@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import PhoneClawCore
 
 private struct InferenceSamplingSnapshot {
     let topK: Int
@@ -123,6 +124,7 @@ extension AgentEngine {
     }
 
     func logPromptDiagnostics(label: String, prompt: String) {
+        #if DEBUG
         let markers = [
             "<|turn>system",
             "<|turn>user",
@@ -145,6 +147,10 @@ extension AgentEngine {
             "sha=\(promptSHA256(prompt)) \(markerSummary) sections=\(sectionHashes)"
         lastTurnPromptDiagnostics.append(diagnostic)
         log(diagnostic)
+        #else
+        _ = label
+        _ = prompt
+        #endif
     }
 
     private func promptSHA256(_ text: String) -> String {
@@ -278,6 +284,10 @@ extension AgentEngine {
         label: String,
         onToken: @escaping @MainActor @Sendable (String) -> Void = { _ in }
     ) async -> String? {
+        guard !Task.isCancelled else {
+            return nil
+        }
+
         let snapshot = InferenceSamplingSnapshot(
             topK: inference.samplingTopK,
             topP: inference.samplingTopP,
@@ -290,27 +300,39 @@ extension AgentEngine {
         inference.samplingTemperature = 0
         inference.maxOutputTokens = min(snapshot.maxOutputTokens, maxOutputTokens)
 
-        let raw = await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-            inference.generate(
-                prompt: prompt,
-                onToken: onToken,
-                onComplete: { result in
-                    switch result {
-                    case .success(let text):
-                        continuation.resume(returning: text)
-                    case .failure(let error):
-                        log("[\(label)] probe failed: \(error.localizedDescription)")
-                        continuation.resume(returning: nil)
+        let consumerBox = LockedStreamTaskBox()
+        let activeInference = inference
+        let raw = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                let consumerTask = inference.generate(
+                    prompt: prompt,
+                    onToken: onToken,
+                    onComplete: { result in
+                        switch result {
+                        case .success(let text):
+                            continuation.resume(returning: text)
+                        case .failure(let error):
+                            log("[\(label)] probe failed: \(error.localizedDescription)")
+                            continuation.resume(returning: nil)
+                        }
                     }
-                }
-            )
+                )
+                consumerBox.set(consumerTask)
+            }
+        } onCancel: {
+            consumerBox.cancel()
+            activeInference.cancel()
         }
 
         inference.samplingTopK = snapshot.topK
         inference.samplingTopP = snapshot.topP
         inference.samplingTemperature = snapshot.temperature
         inference.maxOutputTokens = snapshot.maxOutputTokens
-        await inference.resetKVSession()
+        if GuardedSkillRouter.shouldResetKVAfterIsolatedProbe(
+            probeSharesPrimaryKVSession: inference.probeSharesPrimaryKVSession
+        ) {
+            await inference.resetKVSession()
+        }
 
         return raw
     }
@@ -382,6 +404,7 @@ extension AgentEngine {
     func resetPromptPipelineState() {
         previousPromptShape = nil
         previousSessionGroup = nil
+        pendingDestructiveConfirmation = nil
     }
 
     func prepareSessionGroupTransitionIfNeeded(for plan: PromptPlan) async {

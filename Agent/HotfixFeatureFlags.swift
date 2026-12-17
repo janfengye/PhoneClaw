@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 
 // MARK: - Hotfix Feature Flags
 //
@@ -17,7 +18,6 @@ private enum HotfixFlagKey: String {
     case enableIOS27FoundationRouter = "ENABLE_IOS27_FOUNDATION_ROUTER"
     case enableFoundationModelsInferenceService = "ENABLE_FOUNDATION_MODELS_INFERENCE_SERVICE"
     case enableFoundationModelsNativeTools = "ENABLE_FOUNDATION_MODELS_NATIVE_TOOLS"
-    case enableLiveFoundationTokenSource = "ENABLE_LIVE_FOUNDATION_TOKEN_SOURCE"
 }
 
 enum HotfixFeatureFlags {
@@ -59,10 +59,6 @@ enum HotfixFeatureFlags {
 
     static var enableFoundationModelsNativeTools: Bool {
         value(for: .enableFoundationModelsNativeTools, defaultValue: false)
-    }
-
-    static var enableLiveFoundationTokenSource: Bool {
-        value(for: .enableLiveFoundationTokenSource, defaultValue: true)
     }
 
     private static func value(for key: HotfixFlagKey, defaultValue: Bool) -> Bool {

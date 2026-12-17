@@ -230,6 +230,13 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     private let inferenceQueue = DispatchQueue(label: "com.litertlm.inference", qos: .default)
     private let chatSessionLock = NSLock()
     private let conversationLock = NSLock()
+    private let lifecycleLock = NSLock()
+    private var abandonedAfterStuckGeneration = false
+    private var isAbandonedAfterStuckGeneration: Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return abandonedAfterStuckGeneration
+    }
 
     private static let log = Logger(subsystem: "PhoneClawEngine", category: "Engine")
     public private(set) var lastSessionBenchmarkSnapshot: SessionBenchmarkSnapshot?
@@ -271,6 +278,7 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     }
 
     deinit {
+        guard !isAbandonedAfterStuckGeneration else { return }
         let eng = engine
         chatSessionLock.lock()
         let ses = chatSession
@@ -462,6 +470,11 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     ///
     /// Safe to call multiple times — subsequent calls are no-ops.
     public func destroySynchronously() {
+        guard !isAbandonedAfterStuckGeneration else { return }
+        // 在进入 inferenceQueue.sync 阻塞等待前，先通过独立会话锁向正在运行的持久化/一次性流发送 C 取消信号，
+        // 防止流回调阻塞在 streamDone.wait() 上导致同步销毁干等整段生成结束甚至触发主线程看门狗。
+        cancelSessionGeneration()
+        cancelConversation()
         inferenceQueue.sync { [self] in
             chatSessionLock.lock()
             if let s = chatSession {
@@ -486,6 +499,28 @@ public final class LiteRTLMEngine: @unchecked Sendable {
             if let eng = engine { litert_lm_engine_delete(eng) }
             engine = nil
         }
+    }
+
+    /// Mark this engine as no longer safe to synchronously tear down.
+    ///
+    /// This is the last-resort path after a generation/cancel bounded wait times
+    /// out. If the native stream is stuck inside `inferenceQueue`, any later
+    /// `destroySynchronously()` or deinit cleanup that queues deletion work there
+    /// can deadlock or pin another cooperative thread. We only send the C cancel
+    /// signals that are callable from outside the queue, then poison the object so
+    /// future teardown attempts become no-ops. The owning backend must stop using
+    /// this engine afterwards.
+    public func abandonAfterStuckGeneration(reason: String) {
+        lifecycleLock.lock()
+        let alreadyAbandoned = abandonedAfterStuckGeneration
+        abandonedAfterStuckGeneration = true
+        lifecycleLock.unlock()
+
+        guard !alreadyAbandoned else { return }
+        cancelSessionGeneration()
+        cancelConversation()
+        status = .error("Abandoned after stuck generation: \(reason)")
+        Self.log.error("Engine abandoned after stuck generation: \(reason, privacy: .public)")
     }
 
     // MARK: - Text Generation (Session API)
@@ -846,6 +881,7 @@ public final class LiteRTLMEngine: @unchecked Sendable {
 
     private var chatSession: OpaquePointer?
     private var chatSessionConfig: OpaquePointer?
+    private var activeOneShotSession: OpaquePointer?
 
     /// Open a persistent session for multi-turn generation with KV cache reuse.
     ///
@@ -909,16 +945,22 @@ public final class LiteRTLMEngine: @unchecked Sendable {
         }
     }
 
-    /// Cancel the active generation in the persistent text session.
+    /// Cancel the active generation in the persistent or one-shot text session.
     public func cancelSessionGeneration() {
         chatSessionLock.lock()
-        guard let session = chatSession else {
-            chatSessionLock.unlock()
-            return
+        let persistent = chatSession
+        let oneShot = activeOneShotSession
+        if let s = persistent {
+            litert_lm_session_cancel_process(s)
         }
-        litert_lm_session_cancel_process(session)
+        if let s = oneShot, s != persistent {
+            litert_lm_session_cancel_process(s)
+        }
+        let didSignal = persistent != nil || oneShot != nil
         chatSessionLock.unlock()
-        Self.log.info("Persistent text session cancel signal sent")
+        if didSignal {
+            Self.log.info("Text session cancel signal sent")
+        }
     }
 
     // MARK: - Persistent Conversation (Multimodal KV Cache Reuse)
@@ -930,6 +972,7 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     private var multimodalConversation: OpaquePointer?
     private var multimodalConvConfig: OpaquePointer?
     private var multimodalSessionConfig: OpaquePointer?
+    private var activeOneShotConversation: OpaquePointer?
     private var nextConversationStreamID: UInt64 = 0
     private var activeConversationStreamID: UInt64?
     private var activeConversationCancelUptimeNs: UInt64?
@@ -1054,11 +1097,13 @@ public final class LiteRTLMEngine: @unchecked Sendable {
         }
     }
 
-    /// Cancel the active generation in the persistent multimodal conversation.
+    /// Cancel the active generation in the persistent or one-shot multimodal conversation.
     public func cancelConversation() {
         let nowNs = Self.monotonicNowNs()
         conversationLock.lock()
-        guard let conversation = multimodalConversation else {
+        let persistent = multimodalConversation
+        let oneShot = activeOneShotConversation
+        guard persistent != nil || oneShot != nil else {
             conversationLock.unlock()
             return
         }
@@ -1066,11 +1111,18 @@ public final class LiteRTLMEngine: @unchecked Sendable {
         if streamID != nil {
             activeConversationCancelUptimeNs = nowNs
         }
-        litert_lm_conversation_cancel_process(conversation)
+        if let c = persistent {
+            litert_lm_conversation_cancel_process(c)
+        }
+        if let c = oneShot, c != persistent {
+            litert_lm_conversation_cancel_process(c)
+        }
         conversationLock.unlock()
         if let streamID {
             let tsMs = nowNs / 1_000_000
             Self.log.info("Conversation stream \(streamID, privacy: .public) cancel signal sent at t=\(tsMs, privacy: .public)ms")
+        } else if oneShot != nil {
+            Self.log.info("One-shot multimodal conversation cancel signal sent")
         }
     }
 
@@ -1209,14 +1261,30 @@ public final class LiteRTLMEngine: @unchecked Sendable {
         )
 
         return AsyncThrowingStream { continuation in
+            let state = LiteRTStreamCallbackBridge(
+                continuation: continuation,
+                extractChunk: { LiteRTLMEngine.extractTextFromConversationResponse($0) }
+            )
+            continuation.onTermination = { @Sendable [weak self] termination in
+                guard case .cancelled = termination else { return }
+                if state.markCancelledAndCheckNeedsNativeCancel() {
+                    self?.cancelConversation()
+                }
+            }
+
             self.inferenceQueue.async { [self] in
                 let urlsToCleanup = tempURLs
                 defer { Self.cleanupTempFiles(urlsToCleanup) }
 
+                guard !state.wasCancelled else {
+                    state.finishBeforeStart(throwing: CancellationError())
+                    return
+                }
+
                 conversationLock.lock()
                 guard let conversation = self.multimodalConversation else {
                     conversationLock.unlock()
-                    continuation.finish(throwing: LiteRTLMError.inferenceFailure(
+                    state.finishBeforeStart(throwing: LiteRTLMError.inferenceFailure(
                         "No persistent conversation open — call openConversation() first"
                     ))
                     return
@@ -1228,75 +1296,70 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                 conversationLock.unlock()
                 Self.log.info("Conversation stream \(streamID, privacy: .public) started")
 
-                let streamDone = DispatchSemaphore(value: 0)
-                let state = StreamCallbackState(
-                    continuation: continuation,
-                    doneSemaphore: streamDone,
-                    onFinish: { [self] in
-                        let finalNs = Self.monotonicNowNs()
-                        var cancelToFinalMs: UInt64?
-                        var shouldLog = false
-                        conversationLock.lock()
-                        if activeConversationStreamID == streamID {
-                            if let cancelNs = activeConversationCancelUptimeNs {
-                                cancelToFinalMs = (finalNs - cancelNs) / 1_000_000
-                            }
-                            activeConversationStreamID = nil
-                            activeConversationCancelUptimeNs = nil
-                            shouldLog = true
+                state.setOnFinish { [self] in
+                    let finalNs = Self.monotonicNowNs()
+                    var cancelToFinalMs: UInt64?
+                    var shouldLog = false
+                    conversationLock.lock()
+                    if activeConversationStreamID == streamID {
+                        if let cancelNs = activeConversationCancelUptimeNs {
+                            cancelToFinalMs = (finalNs - cancelNs) / 1_000_000
                         }
-                        conversationLock.unlock()
-
-                        guard shouldLog else { return }
-                        let tsMs = finalNs / 1_000_000
-                        if let cancelToFinalMs {
-                            Self.log.info("Conversation stream \(streamID, privacy: .public) final callback at t=\(tsMs, privacy: .public)ms cancel_to_final_ms=\(cancelToFinalMs, privacy: .public)")
-                        } else {
-                            Self.log.info("Conversation stream \(streamID, privacy: .public) final callback at t=\(tsMs, privacy: .public)ms")
-                        }
+                        activeConversationStreamID = nil
+                        activeConversationCancelUptimeNs = nil
+                        shouldLog = true
                     }
-                )
+                    conversationLock.unlock()
+
+                    guard shouldLog else { return }
+                    let tsMs = finalNs / 1_000_000
+                    if let cancelToFinalMs {
+                        Self.log.info("Conversation stream \(streamID, privacy: .public) final callback at t=\(tsMs, privacy: .public)ms cancel_to_final_ms=\(cancelToFinalMs, privacy: .public)")
+                    } else {
+                        Self.log.info("Conversation stream \(streamID, privacy: .public) final callback at t=\(tsMs, privacy: .public)ms")
+                    }
+                }
+
+                guard state.tryMarkStarted() else {
+                    conversationLock.lock()
+                    if activeConversationStreamID == streamID {
+                        activeConversationStreamID = nil
+                        activeConversationCancelUptimeNs = nil
+                    }
+                    conversationLock.unlock()
+                    state.finishBeforeStart(throwing: CancellationError())
+                    return
+                }
+
                 let statePtr = Unmanaged.passRetained(state).toOpaque()
 
                 var utf8Bytes = Array(messageJSON.utf8)
                 utf8Bytes.append(0)
 
-                let result = utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
-                    litert_lm_conversation_send_message_stream(
-                        conversation,
-                        buf.baseAddress!,
-                        nil,
-                        { callbackData, chunk, isFinal, errorMsg in
-                            guard let cbData = callbackData else { return }
-                            let st = Unmanaged<StreamCallbackState>.fromOpaque(cbData)
-                                .takeUnretainedValue()
-
-                            let errorMessage: String? = {
-                                guard let errorMsg else { return nil }
-                                let msg = String(cString: errorMsg)
-                                return msg.isEmpty ? nil : msg
-                            }()
-
-                            if let chunk, errorMessage == nil {
-                                let raw = String(cString: chunk)
-                                let text = LiteRTLMEngine.extractTextFromConversationResponse(raw)
-                                if !text.isEmpty { st.continuation.yield(text) }
+                let result = withExtendedLifetime(state) {
+                    utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
+                        let startRC = litert_lm_conversation_send_message_stream(
+                            conversation,
+                            buf.baseAddress!,
+                            nil,
+                            { callbackData, chunk, isFinal, errorMsg in
+                                LiteRTStreamCallbackBridge.handleNativeCallback(
+                                    callbackData: callbackData,
+                                    chunk: chunk,
+                                    isFinal: isFinal,
+                                    errorMsg: errorMsg
+                                )
+                            },
+                            statePtr
+                        )
+                        if startRC == 0 {
+                            if state.wasCancelled {
+                                self.cancelConversation()
                             }
-
-                            if isFinal || errorMessage != nil {
-                                st.onFinish?()
-                                if let error = errorMessage {
-                                    st.continuation.finish(throwing: LiteRTLMError.inferenceFailure(error))
-                                } else {
-                                    st.continuation.finish()
-                                }
-                                let semaphore = st.doneSemaphore
-                                Unmanaged<StreamCallbackState>.fromOpaque(cbData).release()
-                                semaphore.signal()
-                            }
-                        },
-                        statePtr
-                    )
+                            _ = state.waitForNativeCompletion()
+                        }
+                        return startRC
+                    }
                 }
 
                 if result != 0 {
@@ -1306,12 +1369,10 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                         activeConversationCancelUptimeNs = nil
                     }
                     conversationLock.unlock()
-                    Unmanaged<StreamCallbackState>.fromOpaque(statePtr).release()
-                    continuation.finish(throwing: LiteRTLMError.inferenceFailure("Failed to start conversation stream"))
+                    _ = state.releaseBridgeReferenceOnce(statePtr)
+                    state.finishBeforeStart(throwing: LiteRTLMError.inferenceFailure("Failed to start conversation stream"))
                     return
                 }
-
-                streamDone.wait()
             }
         }
     }
@@ -1355,71 +1416,77 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     /// - Returns: An `AsyncThrowingStream` yielding text chunks.
     public func sessionGenerateStreaming(input: String) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
+            let state = LiteRTStreamCallbackBridge(continuation: continuation)
+            continuation.onTermination = { @Sendable [weak self] termination in
+                guard case .cancelled = termination else { return }
+                if state.markCancelledAndCheckNeedsNativeCancel() {
+                    self?.cancelSessionGeneration()
+                }
+            }
+
             self.inferenceQueue.async { [self] in
+                guard !state.wasCancelled else {
+                    state.finishBeforeStart(throwing: CancellationError())
+                    return
+                }
+
                 chatSessionLock.lock()
                 let session = self.chatSession
                 chatSessionLock.unlock()
 
                 guard let session else {
-                    continuation.finish(throwing: LiteRTLMError.inferenceFailure("No persistent session open — call openSession() first"))
+                    state.finishBeforeStart(throwing: LiteRTLMError.inferenceFailure("No persistent session open — call openSession() first"))
                     return
                 }
 
-                let streamDone = DispatchSemaphore(value: 0)
-                let state = StreamCallbackState(continuation: continuation, doneSemaphore: streamDone)
+                guard state.tryMarkStarted() else {
+                    state.finishBeforeStart(throwing: CancellationError())
+                    return
+                }
+
                 let statePtr = Unmanaged.passRetained(state).toOpaque()
 
-                // Copy prompt to heap — C API is non-blocking, callback may fire
-                // after withCString's stack buffer is freed.
+                // Keep UTF-8 buffer and LiteRtLmInputData alive until native streaming completes.
                 var utf8Bytes = Array(input.utf8)
                 utf8Bytes.append(0) // null-terminate
 
-                let result = utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
-                    var inputData = LiteRtLmInputData(
-                        type: kLiteRtLmInputDataTypeText,
-                        data: UnsafeRawPointer(buf.baseAddress!),
-                        size: utf8Bytes.count - 1 // exclude null terminator
-                    )
-                    return litert_lm_session_generate_content_stream(
-                        session, &inputData, 1,
-                        { callbackData, chunk, isFinal, errorMsg in
-                            guard let cbData = callbackData else { return }
-                            let st = Unmanaged<StreamCallbackState>.fromOpaque(cbData)
-                                .takeUnretainedValue()
-
-                            let errorMessage: String? = {
-                                guard let errorMsg else { return nil }
-                                let msg = String(cString: errorMsg)
-                                return msg.isEmpty ? nil : msg
-                            }()
-
-                            if let chunk, errorMessage == nil {
-                                let text = String(cString: chunk)
-                                if !text.isEmpty { st.continuation.yield(text) }
-                            }
-
-                            if isFinal || errorMessage != nil {
-                                if let error = errorMessage {
-                                    st.continuation.finish(throwing: LiteRTLMError.inferenceFailure(error))
-                                } else {
-                                    st.continuation.finish()
+                let result = withExtendedLifetime(state) {
+                    utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
+                        let inputData = LiteRtLmInputData(
+                            type: kLiteRtLmInputDataTypeText,
+                            data: UnsafeRawPointer(buf.baseAddress!),
+                            size: utf8Bytes.count - 1 // exclude null terminator
+                        )
+                        return withUnsafePointer(to: inputData) { inputPtr -> Int32 in
+                            let startRC = litert_lm_session_generate_content_stream(
+                                session, inputPtr, 1,
+                                { callbackData, chunk, isFinal, errorMsg in
+                                    LiteRTStreamCallbackBridge.handleNativeCallback(
+                                        callbackData: callbackData,
+                                        chunk: chunk,
+                                        isFinal: isFinal,
+                                        errorMsg: errorMsg
+                                    )
+                                },
+                                statePtr
+                            )
+                            if startRC == 0 {
+                                if state.wasCancelled {
+                                    self.cancelSessionGeneration()
                                 }
-                                let semaphore = st.doneSemaphore
-                                Unmanaged<StreamCallbackState>.fromOpaque(cbData).release()
-                                semaphore.signal()
+                                _ = state.waitForNativeCompletion()
                             }
-                        },
-                        statePtr
-                    )
+                            return startRC
+                        }
+                    }
                 }
 
                 if result != 0 {
-                    Unmanaged<StreamCallbackState>.fromOpaque(statePtr).release()
-                    continuation.finish(throwing: LiteRTLMError.inferenceFailure("Failed to start stream"))
+                    _ = state.releaseBridgeReferenceOnce(statePtr)
+                    state.finishBeforeStart(throwing: LiteRTLMError.inferenceFailure("Failed to start stream"))
                     return
                 }
 
-                streamDone.wait()
                 self.logSessionBenchmark(session)
             }
         }
@@ -1440,7 +1507,15 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                     let (session, sessionConfig) = try self.createSession(
                         engine: eng, temperature: temperature, maxTokens: maxTokens
                     )
+                    self.chatSessionLock.lock()
+                    self.activeOneShotSession = session
+                    self.chatSessionLock.unlock()
                     defer {
+                        self.chatSessionLock.lock()
+                        if self.activeOneShotSession == session {
+                            self.activeOneShotSession = nil
+                        }
+                        self.chatSessionLock.unlock()
                         litert_lm_session_delete(session)
                         litert_lm_session_config_delete(sessionConfig)
                     }
@@ -1477,80 +1552,105 @@ public final class LiteRTLMEngine: @unchecked Sendable {
         maxTokens: Int32
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
+            let state = LiteRTStreamCallbackBridge(continuation: continuation)
+            continuation.onTermination = { @Sendable [weak self] termination in
+                guard case .cancelled = termination else { return }
+                if state.markCancelledAndCheckNeedsNativeCancel() {
+                    self?.cancelSessionGeneration()
+                }
+            }
+
             self.inferenceQueue.async { [self] in
                 do {
+                    guard !state.wasCancelled else {
+                        state.finishBeforeStart(throwing: CancellationError())
+                        return
+                    }
                     try self.ensureReady()
                     guard let eng = self.engine else {
-                        continuation.finish(throwing: LiteRTLMError.modelNotLoaded)
+                        state.finishBeforeStart(throwing: LiteRTLMError.modelNotLoaded)
                         return
                     }
 
                     let (session, sessionConfig) = try self.createSession(
                         engine: eng, temperature: temperature, maxTokens: maxTokens
                     )
+                    self.chatSessionLock.lock()
+                    self.activeOneShotSession = session
+                    self.chatSessionLock.unlock()
 
-                    let streamDone = DispatchSemaphore(value: 0)
-                    let state = StreamCallbackState(continuation: continuation, doneSemaphore: streamDone)
-                    let statePtr = Unmanaged.passRetained(state).toOpaque()
-
-                    // Copy prompt to heap — C API is non-blocking, callback may fire
-                    // after withCString's stack buffer is freed.
-                    var utf8Bytes = Array(prompt.utf8)
-                    utf8Bytes.append(0)
-
-                    let result = utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
-                        var input = LiteRtLmInputData(
-                            type: kLiteRtLmInputDataTypeText,
-                            data: UnsafeRawPointer(buf.baseAddress!),
-                            size: utf8Bytes.count - 1
-                        )
-                        return litert_lm_session_generate_content_stream(
-                            session, &input, 1,
-                            { callbackData, chunk, isFinal, errorMsg in
-                                guard let cbData = callbackData else { return }
-                                let st = Unmanaged<StreamCallbackState>.fromOpaque(cbData)
-                                    .takeUnretainedValue()
-
-                                let errorMessage: String? = {
-                                    guard let errorMsg else { return nil }
-                                    let msg = String(cString: errorMsg)
-                                    return msg.isEmpty ? nil : msg
-                                }()
-
-                                if let chunk, errorMessage == nil {
-                                    let text = String(cString: chunk)
-                                    if !text.isEmpty { st.continuation.yield(text) }
-                                }
-
-                                if isFinal || errorMessage != nil {
-                                    if let error = errorMessage {
-                                        st.continuation.finish(throwing: LiteRTLMError.inferenceFailure(error))
-                                    } else {
-                                        st.continuation.finish()
-                                    }
-                                    let semaphore = st.doneSemaphore
-                                    Unmanaged<StreamCallbackState>.fromOpaque(cbData).release()
-                                    semaphore.signal()
-                                }
-                            },
-                            statePtr
-                        )
-                    }
-
-                    if result != 0 {
-                        Unmanaged<StreamCallbackState>.fromOpaque(statePtr).release()
+                    guard state.tryMarkStarted() else {
+                        self.chatSessionLock.lock()
+                        if self.activeOneShotSession == session {
+                            self.activeOneShotSession = nil
+                        }
+                        self.chatSessionLock.unlock()
                         litert_lm_session_delete(session)
                         litert_lm_session_config_delete(sessionConfig)
-                        continuation.finish(throwing: LiteRTLMError.inferenceFailure("Failed to start stream"))
+                        state.finishBeforeStart(throwing: CancellationError())
                         return
                     }
 
-                    streamDone.wait()
+                    let statePtr = Unmanaged.passRetained(state).toOpaque()
+
+                    // Keep UTF-8 buffer and LiteRtLmInputData alive until native streaming completes.
+                    var utf8Bytes = Array(prompt.utf8)
+                    utf8Bytes.append(0)
+
+                    let result = withExtendedLifetime(state) {
+                        utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
+                            let input = LiteRtLmInputData(
+                                type: kLiteRtLmInputDataTypeText,
+                                data: UnsafeRawPointer(buf.baseAddress!),
+                                size: utf8Bytes.count - 1
+                            )
+                            return withUnsafePointer(to: input) { inputPtr -> Int32 in
+                                let startRC = litert_lm_session_generate_content_stream(
+                                    session, inputPtr, 1,
+                                    { callbackData, chunk, isFinal, errorMsg in
+                                        LiteRTStreamCallbackBridge.handleNativeCallback(
+                                            callbackData: callbackData,
+                                            chunk: chunk,
+                                            isFinal: isFinal,
+                                            errorMsg: errorMsg
+                                        )
+                                    },
+                                    statePtr
+                                )
+                                if startRC == 0 {
+                                    if state.wasCancelled {
+                                        self.cancelSessionGeneration()
+                                    }
+                                    _ = state.waitForNativeCompletion()
+                                }
+                                return startRC
+                            }
+                        }
+                    }
+
+                    if result != 0 {
+                        _ = state.releaseBridgeReferenceOnce(statePtr)
+                        self.chatSessionLock.lock()
+                        if self.activeOneShotSession == session {
+                            self.activeOneShotSession = nil
+                        }
+                        self.chatSessionLock.unlock()
+                        litert_lm_session_delete(session)
+                        litert_lm_session_config_delete(sessionConfig)
+                        state.finishBeforeStart(throwing: LiteRTLMError.inferenceFailure("Failed to start stream"))
+                        return
+                    }
+
+                    self.chatSessionLock.lock()
+                    if self.activeOneShotSession == session {
+                        self.activeOneShotSession = nil
+                    }
+                    self.chatSessionLock.unlock()
                     self.logSessionBenchmark(session)
                     litert_lm_session_delete(session)
                     litert_lm_session_config_delete(sessionConfig)
                 } catch {
-                    continuation.finish(throwing: error)
+                    state.finishBeforeStart(throwing: error)
                 }
             }
         }
@@ -1682,7 +1782,15 @@ public final class LiteRTLMEngine: @unchecked Sendable {
                         litert_lm_session_config_delete(sessionConfig)
                         throw LiteRTLMError.inferenceFailure("Failed to create conversation")
                     }
+                    self.conversationLock.lock()
+                    self.activeOneShotConversation = conversation
+                    self.conversationLock.unlock()
                     defer {
+                        self.conversationLock.lock()
+                        if self.activeOneShotConversation == conversation {
+                            self.activeOneShotConversation = nil
+                        }
+                        self.conversationLock.unlock()
                         litert_lm_conversation_delete(conversation)
                         litert_lm_conversation_config_delete(convConfig)
                         litert_lm_session_config_delete(sessionConfig)
@@ -1716,110 +1824,133 @@ public final class LiteRTLMEngine: @unchecked Sendable {
         maxTokens: Int
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
+            let state = LiteRTStreamCallbackBridge(
+                continuation: continuation,
+                extractChunk: { LiteRTLMEngine.extractTextFromConversationResponse($0) }
+            )
+            continuation.onTermination = { @Sendable [weak self] termination in
+                guard case .cancelled = termination else { return }
+                if state.markCancelledAndCheckNeedsNativeCancel() {
+                    self?.cancelConversation()
+                }
+            }
+
             self.inferenceQueue.async { [self] in
                 let urlsToCleanup = tempURLs
-                do {
-                    guard let eng = self.engine else {
-                        Self.cleanupTempFiles(urlsToCleanup)
-                        continuation.finish(throwing: LiteRTLMError.modelNotLoaded)
-                        return
+                guard !state.wasCancelled else {
+                    Self.cleanupTempFiles(urlsToCleanup)
+                    state.finishBeforeStart(throwing: CancellationError())
+                    return
+                }
+
+                guard let eng = self.engine else {
+                    Self.cleanupTempFiles(urlsToCleanup)
+                    state.finishBeforeStart(throwing: LiteRTLMError.modelNotLoaded)
+                    return
+                }
+
+                guard let sessionConfig = litert_lm_session_config_create() else {
+                    Self.cleanupTempFiles(urlsToCleanup)
+                    state.finishBeforeStart(throwing: LiteRTLMError.inferenceFailure("Failed to create session config"))
+                    return
+                }
+                litert_lm_session_config_set_max_output_tokens(sessionConfig, Int32(maxTokens))
+                var samplerParams = LiteRtLmSamplerParams(
+                    type: kLiteRtLmSamplerTypeTopP, top_k: 40, top_p: 0.95,
+                    temperature: temperature, seed: 0
+                )
+                litert_lm_session_config_set_sampler_params(sessionConfig, &samplerParams)
+
+                // Builder-style conversation config (LiteRT-LM v0.11+).
+                guard let convConfig = litert_lm_conversation_config_create() else {
+                    litert_lm_session_config_delete(sessionConfig)
+                    Self.cleanupTempFiles(urlsToCleanup)
+                    state.finishBeforeStart(throwing: LiteRTLMError.inferenceFailure("Failed to create conversation config"))
+                    return
+                }
+                litert_lm_conversation_config_set_session_config(convConfig, sessionConfig)
+
+                guard let conversation = litert_lm_conversation_create(eng, convConfig) else {
+                    litert_lm_conversation_config_delete(convConfig)
+                    litert_lm_session_config_delete(sessionConfig)
+                    Self.cleanupTempFiles(urlsToCleanup)
+                    state.finishBeforeStart(throwing: LiteRTLMError.inferenceFailure("Failed to create conversation"))
+                    return
+                }
+                self.conversationLock.lock()
+                self.activeOneShotConversation = conversation
+                self.conversationLock.unlock()
+
+                guard state.tryMarkStarted() else {
+                    self.conversationLock.lock()
+                    if self.activeOneShotConversation == conversation {
+                        self.activeOneShotConversation = nil
                     }
-
-                    guard let sessionConfig = litert_lm_session_config_create() else {
-                        Self.cleanupTempFiles(urlsToCleanup)
-                        continuation.finish(throwing: LiteRTLMError.inferenceFailure("Failed to create session config"))
-                        return
-                    }
-                    litert_lm_session_config_set_max_output_tokens(sessionConfig, Int32(maxTokens))
-                    var samplerParams = LiteRtLmSamplerParams(
-                        type: kLiteRtLmSamplerTypeTopP, top_k: 40, top_p: 0.95,
-                        temperature: temperature, seed: 0
-                    )
-                    litert_lm_session_config_set_sampler_params(sessionConfig, &samplerParams)
-
-                    // Builder-style conversation config (LiteRT-LM v0.11+).
-                    guard let convConfig = litert_lm_conversation_config_create() else {
-                        litert_lm_session_config_delete(sessionConfig)
-                        Self.cleanupTempFiles(urlsToCleanup)
-                        continuation.finish(throwing: LiteRTLMError.inferenceFailure("Failed to create conversation config"))
-                        return
-                    }
-                    litert_lm_conversation_config_set_session_config(convConfig, sessionConfig)
-
-                    guard let conversation = litert_lm_conversation_create(eng, convConfig) else {
-                        litert_lm_conversation_config_delete(convConfig)
-                        litert_lm_session_config_delete(sessionConfig)
-                        Self.cleanupTempFiles(urlsToCleanup)
-                        continuation.finish(throwing: LiteRTLMError.inferenceFailure("Failed to create conversation"))
-                        return
-                    }
-
-                    let streamDone = DispatchSemaphore(value: 0)
-                    let state = StreamCallbackState(continuation: continuation, doneSemaphore: streamDone)
-                    let statePtr = Unmanaged.passRetained(state).toOpaque()
-
-                    // Copy message JSON to heap — C API is non-blocking
-                    var utf8Bytes = Array(messageJSON.utf8)
-                    utf8Bytes.append(0)
-
-                    let result = utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
-                        litert_lm_conversation_send_message_stream(
-                            conversation,
-                            buf.baseAddress!,
-                            nil,
-                            { callbackData, chunk, isFinal, errorMsg in
-                                guard let cbData = callbackData else { return }
-                                let st = Unmanaged<StreamCallbackState>.fromOpaque(cbData)
-                                    .takeUnretainedValue()
-
-                                let errorMessage: String? = {
-                                    guard let errorMsg else { return nil }
-                                    let msg = String(cString: errorMsg)
-                                    return msg.isEmpty ? nil : msg
-                                }()
-
-                                if let chunk, errorMessage == nil {
-                                    let raw = String(cString: chunk)
-                                    // Conversation API streams JSON chunks, not plain text.
-                                    // Extract the text content from the JSON envelope.
-                                    let text = LiteRTLMEngine.extractTextFromConversationResponse(raw)
-                                    if !text.isEmpty { st.continuation.yield(text) }
-                                }
-
-                                if isFinal || errorMessage != nil {
-                                    if let error = errorMessage {
-                                        st.continuation.finish(throwing: LiteRTLMError.inferenceFailure(error))
-                                    } else {
-                                        st.continuation.finish()
-                                    }
-                                    let semaphore = st.doneSemaphore
-                                    Unmanaged<StreamCallbackState>.fromOpaque(cbData).release()
-                                    semaphore.signal()
-                                }
-                            },
-                            statePtr
-                        )
-                    }
-
-                    if result != 0 {
-                        Unmanaged<StreamCallbackState>.fromOpaque(statePtr).release()
-                        litert_lm_conversation_delete(conversation)
-                        litert_lm_conversation_config_delete(convConfig)
-                        litert_lm_session_config_delete(sessionConfig)
-                        Self.cleanupTempFiles(urlsToCleanup)
-                        continuation.finish(throwing: LiteRTLMError.inferenceFailure("Failed to start conversation stream"))
-                        return
-                    }
-
-                    streamDone.wait()
+                    self.conversationLock.unlock()
                     litert_lm_conversation_delete(conversation)
                     litert_lm_conversation_config_delete(convConfig)
                     litert_lm_session_config_delete(sessionConfig)
                     Self.cleanupTempFiles(urlsToCleanup)
-                } catch {
-                    Self.cleanupTempFiles(urlsToCleanup)
-                    continuation.finish(throwing: error)
+                    state.finishBeforeStart(throwing: CancellationError())
+                    return
                 }
+
+                let statePtr = Unmanaged.passRetained(state).toOpaque()
+
+                // Keep message JSON buffer alive until native streaming completes.
+                var utf8Bytes = Array(messageJSON.utf8)
+                utf8Bytes.append(0)
+
+                let result = withExtendedLifetime(state) {
+                    utf8Bytes.withUnsafeBufferPointer { buf -> Int32 in
+                        let startRC = litert_lm_conversation_send_message_stream(
+                            conversation,
+                            buf.baseAddress!,
+                            nil,
+                            { callbackData, chunk, isFinal, errorMsg in
+                                LiteRTStreamCallbackBridge.handleNativeCallback(
+                                    callbackData: callbackData,
+                                    chunk: chunk,
+                                    isFinal: isFinal,
+                                    errorMsg: errorMsg
+                                )
+                            },
+                            statePtr
+                        )
+                        if startRC == 0 {
+                            if state.wasCancelled {
+                                self.cancelConversation()
+                            }
+                            _ = state.waitForNativeCompletion()
+                        }
+                        return startRC
+                    }
+                }
+
+                if result != 0 {
+                    _ = state.releaseBridgeReferenceOnce(statePtr)
+                    self.conversationLock.lock()
+                    if self.activeOneShotConversation == conversation {
+                        self.activeOneShotConversation = nil
+                    }
+                    self.conversationLock.unlock()
+                    litert_lm_conversation_delete(conversation)
+                    litert_lm_conversation_config_delete(convConfig)
+                    litert_lm_session_config_delete(sessionConfig)
+                    Self.cleanupTempFiles(urlsToCleanup)
+                    state.finishBeforeStart(throwing: LiteRTLMError.inferenceFailure("Failed to start conversation stream"))
+                    return
+                }
+
+                self.conversationLock.lock()
+                if self.activeOneShotConversation == conversation {
+                    self.activeOneShotConversation = nil
+                }
+                self.conversationLock.unlock()
+                litert_lm_conversation_delete(conversation)
+                litert_lm_conversation_config_delete(convConfig)
+                litert_lm_session_config_delete(sessionConfig)
+                Self.cleanupTempFiles(urlsToCleanup)
             }
         }
     }
@@ -1958,19 +2089,223 @@ public final class LiteRTLMEngine: @unchecked Sendable {
     }
 }
 
-// MARK: - Stream Callback State
+// MARK: - Stream Callback Bridge
 
-private final class StreamCallbackState: @unchecked Sendable {
-    let continuation: AsyncThrowingStream<String, Error>.Continuation
-    let doneSemaphore: DispatchSemaphore
-    let onFinish: (() -> Void)?
+/// Thread-safe, atomic once-guarded bridge between LiteRT-LM's asynchronous C stream callback
+/// and Swift's `AsyncThrowingStream` + `inferenceQueue` teardown barrier.
+public final class LiteRTStreamCallbackBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private let continuation: AsyncThrowingStream<String, Error>.Continuation
+    private let wakeSemaphore = DispatchSemaphore(value: 0)
+    private let extractChunk: @Sendable (String) -> String
+    private var onFinish: (@Sendable () -> Void)?
 
-    init(continuation: AsyncThrowingStream<String, Error>.Continuation,
-         doneSemaphore: DispatchSemaphore,
-         onFinish: (() -> Void)? = nil) {
+    private var isStarted = false
+    private var isCancelled = false
+    private var didFinishContinuation = false
+    private var didReceiveNonFinalError = false
+    private var didReceiveFinal = false
+    private var didReleaseBridgeRef = false
+
+    public init(
+        continuation: AsyncThrowingStream<String, Error>.Continuation,
+        extractChunk: @escaping @Sendable (String) -> String = { $0 },
+        onFinish: (@Sendable () -> Void)? = nil
+    ) {
         self.continuation = continuation
-        self.doneSemaphore = doneSemaphore
+        self.extractChunk = extractChunk
         self.onFinish = onFinish
+    }
+
+    public func setOnFinish(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        self.onFinish = handler
+        lock.unlock()
+    }
+
+    public var wasCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isCancelled
+    }
+
+    public var didReleaseBridgeReferenceForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didReleaseBridgeRef
+    }
+
+    /// Marks the stream cancelled from consumer `onTermination(.cancelled)`.
+    /// Returns `true` iff the native stream has started and has not yet delivered its final callback.
+    public func markCancelledAndCheckNeedsNativeCancel() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !didReceiveFinal else { return false }
+        isCancelled = true
+        return isStarted
+    }
+
+    /// Transitions into active C stream state if not already cancelled.
+    public func tryMarkStarted() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isCancelled, !didReceiveFinal else { return false }
+        isStarted = true
+        return true
+    }
+
+    /// Atomically releases a retained `Unmanaged` pointer at most once (for start-failure cleanup).
+    @discardableResult
+    public func releaseBridgeReferenceOnce(_ rawPtr: UnsafeMutableRawPointer) -> Bool {
+        lock.lock()
+        guard !didReleaseBridgeRef else {
+            lock.unlock()
+            return false
+        }
+        didReleaseBridgeRef = true
+        lock.unlock()
+        Unmanaged<LiteRTStreamCallbackBridge>.fromOpaque(rawPtr).release()
+        return true
+    }
+
+    /// Finishes the stream before entering native wait (e.g. cancelled before start or C API returned error).
+    public func finishBeforeStart(throwing error: Error) {
+        let (shouldFinish, finishHook): (Bool, (@Sendable () -> Void)?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            didReceiveFinal = true
+            guard !didFinishContinuation else { return (false, nil) }
+            didFinishContinuation = true
+            let hook = onFinish
+            onFinish = nil
+            return (true, hook)
+        }()
+        if shouldFinish {
+            finishHook?()
+            continuation.finish(throwing: error)
+        }
+    }
+
+    /// Entry point invoked from LiteRT-LM's C `LiteRtLmStreamCallback`.
+    public static func handleNativeCallback(
+        callbackData: UnsafeMutableRawPointer?,
+        chunk: UnsafePointer<CChar>?,
+        isFinal: Bool,
+        errorMsg: UnsafePointer<CChar>?
+    ) {
+        guard let cbData = callbackData else { return }
+        let st = Unmanaged<LiteRTStreamCallbackBridge>.fromOpaque(cbData).takeUnretainedValue()
+        st.receive(cbData: cbData, chunk: chunk, isFinal: isFinal, errorMsg: errorMsg)
+    }
+
+    private func receive(
+        cbData: UnsafeMutableRawPointer,
+        chunk: UnsafePointer<CChar>?,
+        isFinal: Bool,
+        errorMsg: UnsafePointer<CChar>?
+    ) {
+        let errorMessage: String? = {
+            guard let errorMsg else { return nil }
+            let msg = String(cString: errorMsg)
+            return msg.isEmpty ? nil : msg
+        }()
+
+        if let chunk, errorMessage == nil {
+            let raw = String(cString: chunk)
+            let text = extractChunk(raw)
+            if !text.isEmpty {
+                lock.lock()
+                let canYield = !didFinishContinuation && !isCancelled
+                lock.unlock()
+                if canYield {
+                    continuation.yield(text)
+                }
+            }
+        }
+
+        guard isFinal || errorMessage != nil else { return }
+
+        var shouldFinishContinuation = false
+        var finishHook: (@Sendable () -> Void)?
+        var shouldWake = false
+        var shouldReleaseBridge = false
+        var cancelledAtFinish = false
+
+        lock.lock()
+        if !didFinishContinuation {
+            didFinishContinuation = true
+            shouldFinishContinuation = true
+            finishHook = onFinish
+            onFinish = nil
+            cancelledAtFinish = isCancelled
+        }
+        if isFinal {
+            if !didReceiveFinal {
+                didReceiveFinal = true
+                shouldWake = true
+            }
+            if !didReleaseBridgeRef {
+                didReleaseBridgeRef = true
+                shouldReleaseBridge = true
+            }
+        } else if errorMessage != nil {
+            if !didReceiveNonFinalError {
+                didReceiveNonFinalError = true
+                shouldWake = true
+            }
+        }
+        lock.unlock()
+
+        if shouldFinishContinuation {
+            finishHook?()
+            if let error = errorMessage {
+                continuation.finish(throwing: cancelledAtFinish ? CancellationError() : LiteRTLMError.inferenceFailure(error))
+            } else if cancelledAtFinish {
+                continuation.finish(throwing: CancellationError())
+            } else {
+                continuation.finish()
+            }
+        }
+
+        if shouldWake {
+            wakeSemaphore.signal()
+        }
+        if shouldReleaseBridge {
+            Unmanaged<LiteRTStreamCallbackBridge>.fromOpaque(cbData).release()
+        }
+    }
+
+    /// Blocks `inferenceQueue` until native delivers `isFinal == true`.
+    /// If native emits `(error != nil, isFinal == false)`, waits up to `nonFinalErrorGraceTimeout`
+    /// for a trailing `isFinal == true` so C++ teardown never races, while preventing a permanent
+    /// queue deadlock if a broken native path never sends `isFinal == true`.
+    @discardableResult
+    public func waitForNativeCompletion(nonFinalErrorGraceTimeout: TimeInterval = 2.0) -> Bool {
+        while true {
+            wakeSemaphore.wait()
+            lock.lock()
+            let finalArrived = didReceiveFinal
+            let nonFinalError = didReceiveNonFinalError
+            lock.unlock()
+            if finalArrived {
+                return true
+            }
+            if nonFinalError {
+                let deadline = DispatchTime.now() + nonFinalErrorGraceTimeout
+                while true {
+                    lock.lock()
+                    let done = didReceiveFinal
+                    lock.unlock()
+                    if done { return true }
+                    if wakeSemaphore.wait(timeout: deadline) == .timedOut {
+                        lock.lock()
+                        let lateDone = didReceiveFinal
+                        lock.unlock()
+                        return lateDone
+                    }
+                }
+            }
+        }
     }
 }
 

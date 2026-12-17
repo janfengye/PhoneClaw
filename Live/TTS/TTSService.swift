@@ -146,25 +146,26 @@ class TTSService {
         //   从 2 → 4 稳定提速 30-50%, 不占额外内存 (只是多出几个线程栈).
         // lengthScale: 0.9 — keqing 原生语速偏慢 (接近朗读味), 0.9 倍语速更接近
         //   日常口语, 同时输出音频更短 → 总合成时间也缩短.
-        var config = sherpaOnnxOfflineTtsConfig(
-            model: sherpaOnnxOfflineTtsModelConfig(
-                vits: sherpaOnnxOfflineTtsVitsModelConfig(
-                    model: modelPath,
-                    lexicon: lexiconPath,
-                    tokens: tokensPath,
-                    dataDir: "",
-                    noiseScale: 0.667,
-                    noiseScaleW: 0.8,
-                    lengthScale: 0.9,
-                    dictDir: dictDir
+        guard let wrapper = withSherpaCStringArena({
+            var config = sherpaOnnxOfflineTtsConfig(
+                model: sherpaOnnxOfflineTtsModelConfig(
+                    vits: sherpaOnnxOfflineTtsVitsModelConfig(
+                        model: modelPath,
+                        lexicon: lexiconPath,
+                        tokens: tokensPath,
+                        dataDir: "",
+                        noiseScale: 0.667,
+                        noiseScaleW: 0.8,
+                        lengthScale: 0.9,
+                        dictDir: dictDir
+                    ),
+                    numThreads: 4,
+                    debug: 0
                 ),
-                numThreads: 4,
-                debug: 0
-            ),
-            ruleFsts: ruleFsts
-        )
-
-        guard let wrapper = SherpaOnnxOfflineTtsWrapper(config: &config) else {
+                ruleFsts: ruleFsts
+            )
+            return SherpaOnnxOfflineTtsWrapper(config: &config)
+        }) else {
             print("[TTS] ❌ sherpa-onnx create failed (keqing zh)")
             return false
         }
@@ -205,25 +206,26 @@ class TTSService {
         //   - dictDir = "" (中文 keqing 专用)
         //   - ruleFsts = "" (Piper 没有 number/date FST 规则)
         // lengthScale: 1.0 — libritts_r 原生语速即日常口语, 不需调整。
-        var config = sherpaOnnxOfflineTtsConfig(
-            model: sherpaOnnxOfflineTtsModelConfig(
-                vits: sherpaOnnxOfflineTtsVitsModelConfig(
-                    model: modelPath,
-                    lexicon: "",
-                    tokens: tokensPath,
-                    dataDir: dataDir,
-                    noiseScale: 0.667,
-                    noiseScaleW: 0.8,
-                    lengthScale: 1.0,
-                    dictDir: ""
+        guard let wrapper = withSherpaCStringArena({
+            var config = sherpaOnnxOfflineTtsConfig(
+                model: sherpaOnnxOfflineTtsModelConfig(
+                    vits: sherpaOnnxOfflineTtsVitsModelConfig(
+                        model: modelPath,
+                        lexicon: "",
+                        tokens: tokensPath,
+                        dataDir: dataDir,
+                        noiseScale: 0.667,
+                        noiseScaleW: 0.8,
+                        lengthScale: 1.0,
+                        dictDir: ""
+                    ),
+                    numThreads: 4,
+                    debug: 0
                 ),
-                numThreads: 4,
-                debug: 0
-            ),
-            ruleFsts: ""
-        )
-
-        guard let wrapper = SherpaOnnxOfflineTtsWrapper(config: &config) else {
+                ruleFsts: ""
+            )
+            return SherpaOnnxOfflineTtsWrapper(config: &config)
+        }) else {
             print("[TTS] ❌ sherpa-onnx create failed (Piper libritts_r-medium en)")
             return false
         }
@@ -332,62 +334,6 @@ class TTSService {
             print("[TTS] Piper Plus config patch failed: \(error.localizedDescription)")
             return nil
         }
-    }
-
-    /// 日语 Supertonic-3 TTS 初始化 (sherpa-onnx Supertonic 后端)。
-    /// Supertonic 是 char/unicode-based 多语模型 (tts.json: n_langs=0, lang_emb_dim=0):
-    /// 语言完全由输入文本字符 + unicode_indexer.bin 决定 — 喂日语文本即读日语, 无需 lang 参数,
-    /// 也不依赖 espeak/OpenJTalk g2p。核心 7 文件: 4 个 int8 onnx
-    /// (duration_predictor/text_encoder/vector_estimator/vocoder) + tts.json
-    /// + unicode_indexer.bin + voice.bin (单一内置音色)。
-    /// 跟 keqing/Piper 一样走 SherpaOnnxOfflineTtsWrapper → playWAV → 共享 AVAudioEngine → AEC,
-    /// 这样日语回声能被消掉 (旧的系统 ja-JP TTS 走独立通路绕开 AEC, 会自打断)。
-    private func initializeSupertonicJA() -> Bool {
-        guard LiveModelDefinition.supertonicJAReady else { return false }
-        #if targetEnvironment(simulator)
-        // 模拟器无 Supertonic 的 sherpa C 符号 (sim stub 只覆盖 vits);
-        // 且 initialize() 在 simulator 已 early-return 系统 TTS, 这里不会被调用。
-        return false
-        #else
-        print("[TTS] Initializing sherpa-onnx + Supertonic-3 (ja)...")
-
-        let asset = LiveModelDefinition.ttsJA
-        let modelDir: String
-        if let bundled = Bundle.main.path(forResource: asset.directoryName, ofType: nil) {
-            modelDir = bundled
-        } else if let downloaded = LiveModelDefinition.resolve(for: asset) {
-            modelDir = downloaded.path
-        } else {
-            return false
-        }
-
-        // numThreads: 4 — Supertonic 的 flow-matching vocoder 是 CPU 瓶颈, 跟 keqing/Piper 一致开 4 线程。
-        var config = sherpaOnnxOfflineTtsConfig(
-            model: sherpaOnnxOfflineTtsModelConfig(
-                numThreads: 4,
-                debug: 0,
-                supertonic: sherpaOnnxOfflineTtsSupertonicModelConfig(
-                    durationPredictor: modelDir + "/duration_predictor.int8.onnx",
-                    textEncoder: modelDir + "/text_encoder.int8.onnx",
-                    vectorEstimator: modelDir + "/vector_estimator.int8.onnx",
-                    vocoder: modelDir + "/vocoder.int8.onnx",
-                    ttsJson: modelDir + "/tts.json",
-                    unicodeIndexer: modelDir + "/unicode_indexer.bin",
-                    voiceStyle: modelDir + "/voice.bin"
-                )
-            )
-        )
-
-        guard let wrapper = SherpaOnnxOfflineTtsWrapper(config: &config) else {
-            print("[TTS] ❌ sherpa-onnx create failed (Supertonic-3 ja)")
-            return false
-        }
-        tts = wrapper
-        // Supertonic-3 单一内置音色 (voice.bin), sid 固定 0。
-        defaultSid = 0
-        print("[TTS] ✅ sherpa-onnx ready (Supertonic-3 ja, unicode-based)")
-        return true
-        #endif
     }
 
     // MARK: - Synthesize (CPU-heavy, NOT main thread)
@@ -515,53 +461,12 @@ class TTSService {
     // MARK: - WAV encoding
 
     private func samplesToWAV(samples: [Float], count: Int, sampleRate: Int) -> Data {
-        Self.encodeWAV(samples: Array(samples.prefix(count)), sampleRate: sampleRate)
-    }
-
-    fileprivate static func encodeWAV(samples: [Float], sampleRate: Int) -> Data {
-        var data = Data()
-        let bitsPerSample: Int16 = 16
-        let numChannels: Int16 = 1
-        let byteRate = Int32(sampleRate * Int(numChannels) * Int(bitsPerSample / 8))
-        let blockAlign = Int16(numChannels * bitsPerSample / 8)
-        let dataSize = Int32(samples.count * Int(blockAlign))
-
-        // RIFF header
-        data.append(contentsOf: "RIFF".utf8)
-        var chunkSize = Int32(36 + dataSize)
-        data.append(Data(bytes: &chunkSize, count: 4))
-        data.append(contentsOf: "WAVE".utf8)
-
-        // fmt subchunk
-        data.append(contentsOf: "fmt ".utf8)
-        var subchunk1Size: Int32 = 16
-        data.append(Data(bytes: &subchunk1Size, count: 4))
-        var audioFormat: Int16 = 1 // PCM
-        data.append(Data(bytes: &audioFormat, count: 2))
-        var channels = numChannels
-        data.append(Data(bytes: &channels, count: 2))
-        var sr = Int32(sampleRate)
-        data.append(Data(bytes: &sr, count: 4))
-        var br = byteRate
-        data.append(Data(bytes: &br, count: 4))
-        var ba = blockAlign
-        data.append(Data(bytes: &ba, count: 2))
-        var bps = bitsPerSample
-        data.append(Data(bytes: &bps, count: 2))
-
-        // data subchunk
-        data.append(contentsOf: "data".utf8)
-        var ds = dataSize
-        data.append(Data(bytes: &ds, count: 4))
-
-        // Convert float samples to int16
-        for sampleValue in samples {
-            let sample = max(-1.0, min(1.0, sampleValue))
-            var int16Sample = Int16(sample * 32767)
-            data.append(Data(bytes: &int16Sample, count: 2))
-        }
-
-        return data
+        WAVEncoder.encodePCM16(
+            samples: Array(samples.prefix(count)),
+            sampleRate: sampleRate,
+            channelCount: 1,
+            roundSamples: false
+        )
     }
 }
 
@@ -664,7 +569,12 @@ private final class PiperPlusJATtsWrapper {
 
         let duration = Double(sampleCount) / Double(outputSampleRate)
         print("[TTS] Piper Plus synth: \(String(format: "%.0f", synthMs))ms, \(String(format: "%.1f", duration))s audio, \(outputSampleRate)Hz")
-        return TTSService.encodeWAV(samples: samples, sampleRate: Int(outputSampleRate))
+        return WAVEncoder.encodePCM16(
+            samples: samples,
+            sampleRate: Int(outputSampleRate),
+            channelCount: 1,
+            roundSamples: false
+        )
     }
 }
 #endif

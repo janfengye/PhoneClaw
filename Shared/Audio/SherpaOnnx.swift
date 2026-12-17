@@ -5,6 +5,11 @@
 
 import Foundation
 
+@discardableResult
+func withSherpaCStringArena<T>(_ body: () throws -> T) rethrows -> T {
+  try body()
+}
+
 struct SherpaOnnxOnlineTransducerModelConfig {}
 struct SherpaOnnxFeatureConfig {}
 struct SherpaOnnxOnlineModelConfig {}
@@ -58,16 +63,34 @@ final class SherpaOnnxOnlineRecongitionResult {
   }
 }
 
-final class SherpaOnnxRecognizer {
+final class SherpaOnnxRecognizer: @unchecked Sendable {
+  private let lock = NSLock()
   init?(config: UnsafePointer<SherpaOnnxOnlineRecognizerConfig>) {}
 
-  func acceptWaveform(samples: [Float], sampleRate: Int = 16_000) {}
-  func isReady() -> Bool { false }
-  func decode() {}
-  func getResult() -> SherpaOnnxOnlineRecongitionResult { SherpaOnnxOnlineRecongitionResult() }
-  func reset(hotwords: String = "") {}
-  func inputFinished() {}
-  func isEndpoint() -> Bool { false }
+  func acceptWaveform(samples: [Float], sampleRate: Int = 16_000) {
+    lock.withLock {}
+  }
+  func isReady() -> Bool {
+    lock.withLock { false }
+  }
+  func decode() {
+    lock.withLock {}
+  }
+  func getResult() -> SherpaOnnxOnlineRecongitionResult {
+    lock.withLock { SherpaOnnxOnlineRecongitionResult() }
+  }
+  func reset(hotwords: String? = nil) {
+    lock.withLock {}
+  }
+  func inputFinished() {
+    lock.withLock {}
+  }
+  func isEndpoint() -> Bool {
+    lock.withLock { false }
+  }
+  func transcribeUtterance(samples: [Float], sampleRate: Int = 16_000, tailPaddingSeconds: Double = 0.3) -> String {
+    lock.withLock { "" }
+  }
 }
 
 // Offline ASR (ReazonSpeech 日语) — simulator stubs。真机实现在下面的 #else 设备块。
@@ -105,7 +128,7 @@ final class SherpaOnnxOfflineRecongitionResult {
   init(text: String = "") { self.text = text }
 }
 
-final class SherpaOnnxOfflineRecognizer {
+final class SherpaOnnxOfflineRecognizer: @unchecked Sendable {
   // simulator: sherpa offline 不可用 → init 直接失败 (nil), 让日语 ASR 在模拟器上判定 unavailable,
   // 而不是「ready 却每次 decode 都空」。真机实现在下面的 #else 设备块。
   init?(config: UnsafePointer<SherpaOnnxOfflineRecognizerConfig>) { return nil }
@@ -167,16 +190,72 @@ final class SherpaOnnxOfflineTtsWrapper {
 
 import Foundation  // For NSString
 
-/// Convert a String from swift to a `const char*` so that we can pass it to
-/// the C language.
-///
-/// - Parameters:
-///   - s: The String to convert.
-/// - Returns: A pointer that can be passed to C as `const char*`
+private final class SherpaCStringArena {
+  private var allocations: [UnsafeMutablePointer<CChar>] = []
 
+  func allocate(_ s: String) -> UnsafePointer<Int8> {
+    guard let copy = strdup(s) else {
+      fatalError("Failed to allocate C string for sherpa-onnx config")
+    }
+    allocations.append(copy)
+    return UnsafePointer<Int8>(copy)
+  }
+
+  deinit {
+    for ptr in allocations {
+      free(ptr)
+    }
+  }
+}
+
+private final class SherpaCStringFallbackPool: @unchecked Sendable {
+  static let shared = SherpaCStringFallbackPool()
+  private let lock = NSLock()
+  private var interned: [String: UnsafePointer<Int8>] = [:]
+
+  func intern(_ s: String) -> UnsafePointer<Int8> {
+    lock.lock()
+    defer { lock.unlock() }
+    if let existing = interned[s] {
+      return existing
+    }
+    guard let copy = strdup(s) else {
+      fatalError("Failed to allocate fallback C string for sherpa-onnx config")
+    }
+    let ptr = UnsafePointer<Int8>(copy)
+    interned[s] = ptr
+    return ptr
+  }
+}
+
+private let sherpaArenaThreadDictionaryKey = "com.phoneclaw.sherpa.cstring.arena"
+
+/// Executes `body` with a thread-local heap C-string arena so every `toCPointer(_:)`
+/// call inside C config builders produces a stable `const char*` independent of ARC /
+/// autorelease pools, and frees all temporary strings deterministically on scope exit.
+@discardableResult
+func withSherpaCStringArena<T>(_ body: () throws -> T) rethrows -> T {
+  let dict = Thread.current.threadDictionary
+  let previous = dict[sherpaArenaThreadDictionaryKey]
+  let arena = SherpaCStringArena()
+  dict[sherpaArenaThreadDictionaryKey] = arena
+  defer {
+    if let previous {
+      dict[sherpaArenaThreadDictionaryKey] = previous
+    } else {
+      dict.removeObject(forKey: sherpaArenaThreadDictionaryKey)
+    }
+  }
+  return try body()
+}
+
+/// Convert a String from swift to a `const char*` so that we can pass it to
+/// the C language without risking dangling NSString autorelease pointers.
 func toCPointer(_ s: String) -> UnsafePointer<Int8>! {
-  let cs = (s as NSString).utf8String
-  return UnsafePointer<Int8>(cs)
+  if let arena = Thread.current.threadDictionary[sherpaArenaThreadDictionaryKey] as? SherpaCStringArena {
+    return arena.allocate(s)
+  }
+  return SherpaCStringFallbackPool.shared.intern(s)
 }
 
 /// Return an instance of SherpaOnnxOnlineTransducerModelConfig.
@@ -412,7 +491,7 @@ class SherpaOnnxOnlineRecongitionResult {
   var timestamps: [Float] { _timestamps }
 }
 
-class SherpaOnnxRecognizer {
+class SherpaOnnxRecognizer: @unchecked Sendable {
   /// A pointer to the underlying counterpart in C
   private let recognizer: OpaquePointer
   private var stream: OpaquePointer
@@ -447,25 +526,53 @@ class SherpaOnnxRecognizer {
   ///   - sampleRate: Sample rate of the input audio samples. Must match
   ///                 the one expected by the model.
   func acceptWaveform(samples: [Float], sampleRate: Int = 16_000) {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxOnlineStreamAcceptWaveform(stream, Int32(sampleRate), samples, Int32(samples.count))
   }
 
   func isReady() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
     return SherpaOnnxIsOnlineStreamReady(recognizer, stream) != 0
   }
 
   /// If there are enough number of feature frames, it invokes the neural
   /// network computation and decoding. Otherwise, it is a no-op.
   func decode() {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxDecodeOnlineStream(recognizer, stream)
   }
 
   /// Get the decoding results so far
   func getResult() -> SherpaOnnxOnlineRecongitionResult {
+    lock.lock()
+    defer { lock.unlock() }
     guard let result = SherpaOnnxGetOnlineStreamResult(recognizer, stream) else {
       fatalError("SherpaOnnxGetOnlineStreamResult returned nil")
     }
     return SherpaOnnxOnlineRecongitionResult(result: result)
+  }
+
+  /// Atomically resets, feeds waveform + tail padding, decodes, and reads the result under `lock`.
+  func transcribeUtterance(samples: [Float], sampleRate: Int = 16_000, tailPaddingSeconds: Double = 0.3) -> String {
+    lock.lock()
+    defer { lock.unlock() }
+    SherpaOnnxOnlineStreamReset(recognizer, stream)
+    SherpaOnnxOnlineStreamAcceptWaveform(stream, Int32(sampleRate), samples, Int32(samples.count))
+    let padCount = max(0, Int(tailPaddingSeconds * Double(sampleRate)))
+    if padCount > 0 {
+      let tailPadding = [Float](repeating: 0, count: padCount)
+      SherpaOnnxOnlineStreamAcceptWaveform(stream, Int32(sampleRate), tailPadding, Int32(tailPadding.count))
+    }
+    while SherpaOnnxIsOnlineStreamReady(recognizer, stream) != 0 {
+      SherpaOnnxDecodeOnlineStream(recognizer, stream)
+    }
+    guard let result = SherpaOnnxGetOnlineStreamResult(recognizer, stream) else {
+      return ""
+    }
+    return SherpaOnnxOnlineRecongitionResult(result: result).text
   }
 
   /// Reset the recognizer, which clears the neural network model state
@@ -475,7 +582,9 @@ class SherpaOnnxRecognizer {
   /// the given hotWords appended to the default hotwords.
   func reset(hotwords: String? = nil) {
     guard let words = hotwords, !words.isEmpty else {
+      lock.lock()
       SherpaOnnxOnlineStreamReset(recognizer, stream)
+      lock.unlock()
       return
     }
 
@@ -494,11 +603,15 @@ class SherpaOnnxRecognizer {
   /// Signal that no more audio samples would be available.
   /// After this call, you cannot call acceptWaveform() any more.
   func inputFinished() {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxOnlineStreamInputFinished(stream)
   }
 
   /// Return true is an endpoint has been detected.
   func isEndpoint() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
     return SherpaOnnxOnlineStreamIsEndpoint(recognizer, stream) != 0
   }
 }
@@ -935,9 +1048,10 @@ class SherpaOnnxOfflineRecongitionResult {
   }
 }
 
-class SherpaOnnxOfflineRecognizer {
+class SherpaOnnxOfflineRecognizer: @unchecked Sendable {
   /// A pointer to the underlying counterpart in C
   private let recognizer: OpaquePointer
+  private let lock = NSLock()
 
   /// Failable: 模型文件缺失/损坏时 C API 返回 null, 传回 nil 而不是 fatalError 崩溃
   /// (跟 online SherpaOnnxRecognizer 的 init? 一致)。
@@ -961,17 +1075,29 @@ class SherpaOnnxOfflineRecognizer {
   ///   - sampleRate: Sample rate of the input audio samples. Must match
   ///                 the one expected by the model.
   func decode(samples: [Float], sampleRate: Int = 16_000) -> SherpaOnnxOfflineRecongitionResult {
-    let stream = createStream()
+    lock.lock()
+    defer { lock.unlock() }
+    guard let rawStream = SherpaOnnxCreateOfflineStream(recognizer) else {
+      fatalError("Failed to create offline stream")
+    }
+    let stream = SherpaOnnxOfflineStreamWrapper(stream: rawStream)
     stream.acceptWaveform(samples: samples, sampleRate: sampleRate)
-    decode(stream: stream)
-    return getResult(stream: stream)
+    SherpaOnnxDecodeOfflineStream(recognizer, stream.stream)
+    guard let resultPtr = SherpaOnnxGetOfflineStreamResult(stream.stream) else {
+      fatalError("Failed to get offline recognition result")
+    }
+    return SherpaOnnxOfflineRecongitionResult(result: resultPtr)
   }
 
   func setConfig(config: UnsafePointer<SherpaOnnxOfflineRecognizerConfig>) {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxOfflineRecognizerSetConfig(recognizer, config)
   }
 
   func createStream() -> SherpaOnnxOfflineStreamWrapper {
+    lock.lock()
+    defer { lock.unlock() }
     guard let stream = SherpaOnnxCreateOfflineStream(recognizer) else {
       fatalError("Failed to create offline stream")
     }
@@ -980,10 +1106,14 @@ class SherpaOnnxOfflineRecognizer {
   }
 
   func decode(stream: SherpaOnnxOfflineStreamWrapper) {
+    lock.lock()
+    defer { lock.unlock() }
     SherpaOnnxDecodeOfflineStream(recognizer, stream.stream)
   }
 
   func getResult(stream: SherpaOnnxOfflineStreamWrapper) -> SherpaOnnxOfflineRecongitionResult {
+    lock.lock()
+    defer { lock.unlock() }
     guard let resultPtr = SherpaOnnxGetOfflineStreamResult(stream.stream) else {
       fatalError("Failed to get offline recognition result")
     }
@@ -1004,185 +1134,15 @@ class SherpaOnnxOfflineStreamWrapper {
   }
 
   func setOption(key: String, value: String) {
-    SherpaOnnxOfflineStreamSetOption(stream, toCPointer(key), toCPointer(value))
+    key.withCString { keyPtr in
+      value.withCString { valuePtr in
+        SherpaOnnxOfflineStreamSetOption(stream, keyPtr, valuePtr)
+      }
+    }
   }
 
   func acceptWaveform(samples: [Float], sampleRate: Int = 16_000) {
     SherpaOnnxAcceptWaveformOffline(stream, Int32(sampleRate), samples, Int32(samples.count))
-  }
-}
-
-func sherpaOnnxSileroVadModelConfig(
-  model: String = "",
-  threshold: Float = 0.5,
-  minSilenceDuration: Float = 0.25,
-  minSpeechDuration: Float = 0.5,
-  windowSize: Int = 512,
-  maxSpeechDuration: Float = 5.0
-) -> SherpaOnnxSileroVadModelConfig {
-  return SherpaOnnxSileroVadModelConfig(
-    model: toCPointer(model),
-    threshold: threshold,
-    min_silence_duration: minSilenceDuration,
-    min_speech_duration: minSpeechDuration,
-    window_size: Int32(windowSize),
-    max_speech_duration: maxSpeechDuration
-  )
-}
-
-func sherpaOnnxTenVadModelConfig(
-  model: String = "",
-  threshold: Float = 0.5,
-  minSilenceDuration: Float = 0.25,
-  minSpeechDuration: Float = 0.5,
-  windowSize: Int = 256,
-  maxSpeechDuration: Float = 5.0
-) -> SherpaOnnxTenVadModelConfig {
-  return SherpaOnnxTenVadModelConfig(
-    model: toCPointer(model),
-    threshold: threshold,
-    min_silence_duration: minSilenceDuration,
-    min_speech_duration: minSpeechDuration,
-    window_size: Int32(windowSize),
-    max_speech_duration: maxSpeechDuration
-  )
-}
-
-func sherpaOnnxVadModelConfig(
-  sileroVad: SherpaOnnxSileroVadModelConfig = sherpaOnnxSileroVadModelConfig(),
-  sampleRate: Int32 = 16000,
-  numThreads: Int = 1,
-  provider: String = "cpu",
-  debug: Int = 0,
-  tenVad: SherpaOnnxTenVadModelConfig = sherpaOnnxTenVadModelConfig()
-) -> SherpaOnnxVadModelConfig {
-  return SherpaOnnxVadModelConfig(
-    silero_vad: sileroVad,
-    sample_rate: sampleRate,
-    num_threads: Int32(numThreads),
-    provider: toCPointer(provider),
-    debug: Int32(debug),
-    ten_vad: tenVad
-  )
-}
-
-class SherpaOnnxCircularBufferWrapper {
-  private let buffer: OpaquePointer
-
-  init?(capacity: Int) {
-    guard let ptr = SherpaOnnxCreateCircularBuffer(Int32(capacity)) else {
-      return nil
-    }
-    self.buffer = ptr
-  }
-
-  deinit {
-    SherpaOnnxDestroyCircularBuffer(buffer)
-  }
-
-  func push(samples: [Float]) {
-    guard !samples.isEmpty else { return }
-    SherpaOnnxCircularBufferPush(buffer, samples, Int32(samples.count))
-  }
-
-  func get(startIndex: Int, n: Int) -> [Float] {
-    guard startIndex >= 0 else { return [] }
-    guard n > 0 else { return [] }
-
-    guard let ptr = SherpaOnnxCircularBufferGet(buffer, Int32(startIndex), Int32(n)) else {
-      return []
-    }
-    defer { SherpaOnnxCircularBufferFree(ptr) }
-
-    return Array(UnsafeBufferPointer(start: ptr, count: n))
-  }
-
-  func pop(n: Int) {
-    guard n > 0 else { return }
-    SherpaOnnxCircularBufferPop(buffer, Int32(n))
-  }
-
-  func size() -> Int {
-    return Int(SherpaOnnxCircularBufferSize(buffer))
-  }
-
-  func reset() {
-    SherpaOnnxCircularBufferReset(buffer)
-  }
-}
-
-class SherpaOnnxSpeechSegmentWrapper {
-  private let p: UnsafePointer<SherpaOnnxSpeechSegment>
-
-  init(p: UnsafePointer<SherpaOnnxSpeechSegment>) {
-    self.p = p
-  }
-
-  deinit {
-    SherpaOnnxDestroySpeechSegment(p)
-  }
-
-  var start: Int {
-    Int(p.pointee.start)
-  }
-
-  var n: Int {
-    Int(p.pointee.n)
-  }
-
-  lazy var samples: [Float] = {
-    Array(UnsafeBufferPointer(start: p.pointee.samples, count: n))
-  }()
-}
-
-class SherpaOnnxVoiceActivityDetectorWrapper {
-  /// A pointer to the underlying counterpart in C
-  private let vad: OpaquePointer
-
-  init?(config: UnsafePointer<SherpaOnnxVadModelConfig>, buffer_size_in_seconds: Float) {
-    guard let vad = SherpaOnnxCreateVoiceActivityDetector(config, buffer_size_in_seconds) else {
-      return nil
-    }
-    self.vad = vad
-  }
-
-  deinit {
-    SherpaOnnxDestroyVoiceActivityDetector(vad)
-  }
-
-  func acceptWaveform(samples: [Float]) {
-    SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad, samples, Int32(samples.count))
-  }
-
-  func isEmpty() -> Bool {
-    return SherpaOnnxVoiceActivityDetectorEmpty(vad) == 1
-  }
-
-  func isSpeechDetected() -> Bool {
-    return SherpaOnnxVoiceActivityDetectorDetected(vad) == 1
-  }
-
-  func pop() {
-    SherpaOnnxVoiceActivityDetectorPop(vad)
-  }
-
-  func clear() {
-    SherpaOnnxVoiceActivityDetectorClear(vad)
-  }
-
-  func front() -> SherpaOnnxSpeechSegmentWrapper? {
-    guard let p = SherpaOnnxVoiceActivityDetectorFront(vad) else {
-      return nil
-    }
-    return SherpaOnnxSpeechSegmentWrapper(p: p)
-  }
-
-  func reset() {
-    SherpaOnnxVoiceActivityDetectorReset(vad)
-  }
-
-  func flush() {
-    SherpaOnnxVoiceActivityDetectorFlush(vad)
   }
 }
 
@@ -1380,41 +1340,6 @@ func sherpaOnnxOfflineTtsConfig(
   )
 }
 
-class SherpaOnnxWaveWrapper {
-  let wave: UnsafePointer<SherpaOnnxWave>!
-
-  class func readWave(filename: String) -> SherpaOnnxWaveWrapper {
-    let wave = SherpaOnnxReadWave(toCPointer(filename))
-    return SherpaOnnxWaveWrapper(wave: wave)
-  }
-
-  init(wave: UnsafePointer<SherpaOnnxWave>!) {
-    self.wave = wave
-  }
-
-  deinit {
-    if let wave {
-      SherpaOnnxFreeWave(wave)
-    }
-  }
-
-  var numSamples: Int {
-    return Int(wave.pointee.num_samples)
-  }
-
-  var sampleRate: Int {
-    return Int(wave.pointee.sample_rate)
-  }
-
-  var samples: [Float] {
-    if numSamples == 0 {
-      return []
-    } else {
-      return [Float](UnsafeBufferPointer(start: wave.pointee.samples, count: numSamples))
-    }
-  }
-}
-
 class SherpaOnnxGeneratedAudioWrapper {
   /// A pointer to the underlying counterpart in C
   let audio: UnsafePointer<SherpaOnnxGeneratedAudio>
@@ -1447,7 +1372,9 @@ class SherpaOnnxGeneratedAudioWrapper {
   }
 
   func save(filename: String) -> Int32 {
-    return SherpaOnnxWriteWave(audio.pointee.samples, n, sampleRate, toCPointer(filename))
+    return filename.withCString { filenamePtr in
+      SherpaOnnxWriteWave(audio.pointee.samples, n, sampleRate, filenamePtr)
+    }
   }
 }
 
@@ -1593,836 +1520,40 @@ class SherpaOnnxOfflineTtsWrapper {
     callback: TtsProgressCallbackWithArg?,
     arg: UnsafeMutableRawPointer?
   ) -> SherpaOnnxGeneratedAudioWrapper? {
-    let bridge = SherpaOnnxGenerationConfigC(config)
-
-    let audio: UnsafePointer<SherpaOnnxGeneratedAudio>? =
-      withUnsafePointer(to: &bridge.cConfig) { configPtr in
-        SherpaOnnxOfflineTtsGenerateWithConfig(
-          tts,
-          toCPointer(text),
-          configPtr,
-          callback,
-          arg
-        )
+    let referenceAudio = config.referenceAudio
+    let extraJson = config.extraJsonString()
+    let audio: UnsafePointer<SherpaOnnxGeneratedAudio>? = text.withCString { textPtr in
+      config.referenceText.withCString { refTextPtr in
+        extraJson.withCString { extraPtr in
+          referenceAudio.withUnsafeBufferPointer { refAudioBuf in
+            var cConfig = SherpaOnnxGenerationConfig(
+              silence_scale: config.silenceScale,
+              speed: config.speed,
+              sid: Int32(config.sid),
+              reference_audio: refAudioBuf.count > 0 ? refAudioBuf.baseAddress : nil,
+              reference_audio_len: Int32(refAudioBuf.count),
+              reference_sample_rate: Int32(config.referenceSampleRate),
+              reference_text: refTextPtr,
+              num_steps: Int32(config.numSteps),
+              extra: extraPtr
+            )
+            return withUnsafePointer(to: &cConfig) { configPtr in
+              SherpaOnnxOfflineTtsGenerateWithConfig(
+                tts,
+                textPtr,
+                configPtr,
+                callback,
+                arg
+              )
+            }
+          }
+        }
       }
+    }
 
     return SherpaOnnxGeneratedAudioWrapper(audio: audio)
   }
 
-}
-
-// spoken language identification
-
-func sherpaOnnxSpokenLanguageIdentificationWhisperConfig(
-  encoder: String,
-  decoder: String,
-  tailPaddings: Int = -1
-) -> SherpaOnnxSpokenLanguageIdentificationWhisperConfig {
-  return SherpaOnnxSpokenLanguageIdentificationWhisperConfig(
-    encoder: toCPointer(encoder),
-    decoder: toCPointer(decoder),
-    tail_paddings: Int32(tailPaddings))
-}
-
-func sherpaOnnxSpokenLanguageIdentificationConfig(
-  whisper: SherpaOnnxSpokenLanguageIdentificationWhisperConfig,
-  numThreads: Int = 1,
-  debug: Int = 0,
-  provider: String = "cpu"
-) -> SherpaOnnxSpokenLanguageIdentificationConfig {
-  return SherpaOnnxSpokenLanguageIdentificationConfig(
-    whisper: whisper,
-    num_threads: Int32(numThreads),
-    debug: Int32(debug),
-    provider: toCPointer(provider))
-}
-
-class SherpaOnnxSpokenLanguageIdentificationResultWrapper {
-  /// A pointer to the underlying counterpart in C
-  let result: UnsafePointer<SherpaOnnxSpokenLanguageIdentificationResult>!
-
-  /// Return the detected language.
-  /// en for English
-  /// zh for Chinese
-  /// es for Spanish
-  /// de for German
-  /// etc.
-  var lang: String {
-    return String(cString: result.pointee.lang)
-  }
-
-  init(result: UnsafePointer<SherpaOnnxSpokenLanguageIdentificationResult>!) {
-    self.result = result
-  }
-
-  deinit {
-    if let result {
-      SherpaOnnxDestroySpokenLanguageIdentificationResult(result)
-    }
-  }
-}
-
-class SherpaOnnxSpokenLanguageIdentificationWrapper {
-  /// A pointer to the underlying counterpart in C
-  let slid: OpaquePointer!
-
-  init(
-    config: UnsafePointer<SherpaOnnxSpokenLanguageIdentificationConfig>!
-  ) {
-    slid = SherpaOnnxCreateSpokenLanguageIdentification(config)
-  }
-
-  deinit {
-    if let slid {
-      SherpaOnnxDestroySpokenLanguageIdentification(slid)
-    }
-  }
-
-  func decode(samples: [Float], sampleRate: Int = 16000)
-    -> SherpaOnnxSpokenLanguageIdentificationResultWrapper
-  {
-    let stream: OpaquePointer! = SherpaOnnxSpokenLanguageIdentificationCreateOfflineStream(slid)
-    SherpaOnnxAcceptWaveformOffline(stream, Int32(sampleRate), samples, Int32(samples.count))
-
-    let result: UnsafePointer<SherpaOnnxSpokenLanguageIdentificationResult>? =
-      SherpaOnnxSpokenLanguageIdentificationCompute(
-        slid,
-        stream)
-
-    SherpaOnnxDestroyOfflineStream(stream)
-    return SherpaOnnxSpokenLanguageIdentificationResultWrapper(result: result)
-  }
-}
-
-// keyword spotting
-
-class SherpaOnnxKeywordResultWrapper {
-  /// A pointer to the underlying counterpart in C
-  let result: UnsafePointer<SherpaOnnxKeywordResult>!
-
-  var keyword: String {
-    return String(cString: result.pointee.keyword)
-  }
-
-  var count: Int32 {
-    return result.pointee.count
-  }
-
-  var tokens: [String] {
-    if let tokensPointer = result.pointee.tokens_arr {
-      var tokens: [String] = []
-      for index in 0..<count {
-        if let tokenPointer = tokensPointer[Int(index)] {
-          let token = String(cString: tokenPointer)
-          tokens.append(token)
-        }
-      }
-      return tokens
-    } else {
-      let tokens: [String] = []
-      return tokens
-    }
-  }
-
-  init(result: UnsafePointer<SherpaOnnxKeywordResult>!) {
-    self.result = result
-  }
-
-  deinit {
-    if let result {
-      SherpaOnnxDestroyKeywordResult(result)
-    }
-  }
-}
-
-func sherpaOnnxKeywordSpotterConfig(
-  featConfig: SherpaOnnxFeatureConfig,
-  modelConfig: SherpaOnnxOnlineModelConfig,
-  keywordsFile: String,
-  maxActivePaths: Int = 4,
-  numTrailingBlanks: Int = 1,
-  keywordsScore: Float = 1.0,
-  keywordsThreshold: Float = 0.25,
-  keywordsBuf: String = "",
-  keywordsBufSize: Int = 0
-) -> SherpaOnnxKeywordSpotterConfig {
-  return SherpaOnnxKeywordSpotterConfig(
-    feat_config: featConfig,
-    model_config: modelConfig,
-    max_active_paths: Int32(maxActivePaths),
-    num_trailing_blanks: Int32(numTrailingBlanks),
-    keywords_score: keywordsScore,
-    keywords_threshold: keywordsThreshold,
-    keywords_file: toCPointer(keywordsFile),
-    keywords_buf: toCPointer(keywordsBuf),
-    keywords_buf_size: Int32(keywordsBufSize)
-  )
-}
-
-class SherpaOnnxKeywordSpotterWrapper {
-  /// A pointer to the underlying counterpart in C
-  let spotter: OpaquePointer!
-  var stream: OpaquePointer!
-
-  init(
-    config: UnsafePointer<SherpaOnnxKeywordSpotterConfig>!
-  ) {
-    spotter = SherpaOnnxCreateKeywordSpotter(config)
-    stream = SherpaOnnxCreateKeywordStream(spotter)
-  }
-
-  deinit {
-    if let stream {
-      SherpaOnnxDestroyOnlineStream(stream)
-    }
-
-    if let spotter {
-      SherpaOnnxDestroyKeywordSpotter(spotter)
-    }
-  }
-
-  func acceptWaveform(samples: [Float], sampleRate: Int = 16000) {
-    SherpaOnnxOnlineStreamAcceptWaveform(stream, Int32(sampleRate), samples, Int32(samples.count))
-  }
-
-  func isReady() -> Bool {
-    return SherpaOnnxIsKeywordStreamReady(spotter, stream) == 1 ? true : false
-  }
-
-  func decode() {
-    SherpaOnnxDecodeKeywordStream(spotter, stream)
-  }
-
-  func reset() {
-    SherpaOnnxResetKeywordStream(spotter, stream)
-  }
-
-  func getResult() -> SherpaOnnxKeywordResultWrapper {
-    let result: UnsafePointer<SherpaOnnxKeywordResult>? = SherpaOnnxGetKeywordResult(
-      spotter, stream)
-    return SherpaOnnxKeywordResultWrapper(result: result)
-  }
-
-  /// Signal that no more audio samples would be available.
-  /// After this call, you cannot call acceptWaveform() any more.
-  func inputFinished() {
-    SherpaOnnxOnlineStreamInputFinished(stream)
-  }
-}
-
-// Punctuation
-
-func sherpaOnnxOfflinePunctuationModelConfig(
-  ctTransformer: String,
-  numThreads: Int = 1,
-  debug: Int = 0,
-  provider: String = "cpu"
-) -> SherpaOnnxOfflinePunctuationModelConfig {
-  return SherpaOnnxOfflinePunctuationModelConfig(
-    ct_transformer: toCPointer(ctTransformer),
-    num_threads: Int32(numThreads),
-    debug: Int32(debug),
-    provider: toCPointer(provider)
-  )
-}
-
-func sherpaOnnxOfflinePunctuationConfig(
-  model: SherpaOnnxOfflinePunctuationModelConfig
-) -> SherpaOnnxOfflinePunctuationConfig {
-  return SherpaOnnxOfflinePunctuationConfig(
-    model: model
-  )
-}
-
-class SherpaOnnxOfflinePunctuationWrapper {
-  /// A pointer to the underlying counterpart in C
-  let ptr: OpaquePointer!
-
-  /// Constructor taking a model config
-  init(
-    config: UnsafePointer<SherpaOnnxOfflinePunctuationConfig>!
-  ) {
-    ptr = SherpaOnnxCreateOfflinePunctuation(config)
-  }
-
-  deinit {
-    if let ptr {
-      SherpaOnnxDestroyOfflinePunctuation(ptr)
-    }
-  }
-
-  func addPunct(text: String) -> String {
-    let cText = SherpaOfflinePunctuationAddPunct(ptr, toCPointer(text))
-    let ans = String(cString: cText!)
-    SherpaOfflinePunctuationFreeText(cText)
-    return ans
-  }
-}
-
-func sherpaOnnxOnlinePunctuationModelConfig(
-  cnnBiLstm: String,
-  bpeVocab: String,
-  numThreads: Int = 1,
-  debug: Int = 0,
-  provider: String = "cpu"
-) -> SherpaOnnxOnlinePunctuationModelConfig {
-  return SherpaOnnxOnlinePunctuationModelConfig(
-    cnn_bilstm: toCPointer(cnnBiLstm),
-    bpe_vocab: toCPointer(bpeVocab),
-    num_threads: Int32(numThreads),
-    debug: Int32(debug),
-    provider: toCPointer(provider))
-}
-
-func sherpaOnnxOnlinePunctuationConfig(
-  model: SherpaOnnxOnlinePunctuationModelConfig
-) -> SherpaOnnxOnlinePunctuationConfig {
-  return SherpaOnnxOnlinePunctuationConfig(model: model)
-}
-
-class SherpaOnnxOnlinePunctuationWrapper {
-  /// A pointer to the underlying counterpart in C
-  let ptr: OpaquePointer!
-
-  /// Constructor taking a model config
-  init(
-    config: UnsafePointer<SherpaOnnxOnlinePunctuationConfig>!
-  ) {
-    ptr = SherpaOnnxCreateOnlinePunctuation(config)
-  }
-
-  deinit {
-    if let ptr {
-      SherpaOnnxDestroyOnlinePunctuation(ptr)
-    }
-  }
-
-  func addPunct(text: String) -> String {
-    let cText = SherpaOnnxOnlinePunctuationAddPunct(ptr, toCPointer(text))
-    let ans = String(cString: cText!)
-    SherpaOnnxOnlinePunctuationFreeText(cText)
-    return ans
-  }
-}
-
-func sherpaOnnxOfflineSpeakerSegmentationPyannoteModelConfig(model: String)
-  -> SherpaOnnxOfflineSpeakerSegmentationPyannoteModelConfig
-{
-  return SherpaOnnxOfflineSpeakerSegmentationPyannoteModelConfig(model: toCPointer(model))
-}
-
-func sherpaOnnxOfflineSpeakerSegmentationModelConfig(
-  pyannote: SherpaOnnxOfflineSpeakerSegmentationPyannoteModelConfig,
-  numThreads: Int = 1,
-  debug: Int = 0,
-  provider: String = "cpu"
-) -> SherpaOnnxOfflineSpeakerSegmentationModelConfig {
-  return SherpaOnnxOfflineSpeakerSegmentationModelConfig(
-    pyannote: pyannote,
-    num_threads: Int32(numThreads),
-    debug: Int32(debug),
-    provider: toCPointer(provider)
-  )
-}
-
-func sherpaOnnxFastClusteringConfig(numClusters: Int = -1, threshold: Float = 0.5)
-  -> SherpaOnnxFastClusteringConfig
-{
-  return SherpaOnnxFastClusteringConfig(num_clusters: Int32(numClusters), threshold: threshold)
-}
-
-func sherpaOnnxSpeakerEmbeddingExtractorConfig(
-  model: String,
-  numThreads: Int = 1,
-  debug: Int = 0,
-  provider: String = "cpu"
-) -> SherpaOnnxSpeakerEmbeddingExtractorConfig {
-  return SherpaOnnxSpeakerEmbeddingExtractorConfig(
-    model: toCPointer(model),
-    num_threads: Int32(numThreads),
-    debug: Int32(debug),
-    provider: toCPointer(provider)
-  )
-}
-
-func sherpaOnnxOfflineSpeakerDiarizationConfig(
-  segmentation: SherpaOnnxOfflineSpeakerSegmentationModelConfig,
-  embedding: SherpaOnnxSpeakerEmbeddingExtractorConfig,
-  clustering: SherpaOnnxFastClusteringConfig,
-  minDurationOn: Float = 0.3,
-  minDurationOff: Float = 0.5
-) -> SherpaOnnxOfflineSpeakerDiarizationConfig {
-  return SherpaOnnxOfflineSpeakerDiarizationConfig(
-    segmentation: segmentation,
-    embedding: embedding,
-    clustering: clustering,
-    min_duration_on: minDurationOn,
-    min_duration_off: minDurationOff
-  )
-}
-
-struct SherpaOnnxOfflineSpeakerDiarizationSegmentWrapper {
-  var start: Float = 0
-  var end: Float = 0
-  var speaker: Int = 0
-}
-
-class SherpaOnnxOfflineSpeakerDiarizationWrapper {
-  /// A pointer to the underlying counterpart in C
-  let impl: OpaquePointer!
-
-  init(
-    config: UnsafePointer<SherpaOnnxOfflineSpeakerDiarizationConfig>!
-  ) {
-    impl = SherpaOnnxCreateOfflineSpeakerDiarization(config)
-  }
-
-  deinit {
-    if let impl {
-      SherpaOnnxDestroyOfflineSpeakerDiarization(impl)
-    }
-  }
-
-  var sampleRate: Int {
-    return Int(SherpaOnnxOfflineSpeakerDiarizationGetSampleRate(impl))
-  }
-
-  // only config.clustering is used. All other fields are ignored
-  func setConfig(config: UnsafePointer<SherpaOnnxOfflineSpeakerDiarizationConfig>!) {
-    SherpaOnnxOfflineSpeakerDiarizationSetConfig(impl, config)
-  }
-
-  func process(samples: [Float]) -> [SherpaOnnxOfflineSpeakerDiarizationSegmentWrapper] {
-    let result = SherpaOnnxOfflineSpeakerDiarizationProcess(
-      impl, samples, Int32(samples.count))
-
-    if result == nil {
-      return []
-    }
-
-    let numSegments = Int(SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments(result))
-
-    let p: UnsafePointer<SherpaOnnxOfflineSpeakerDiarizationSegment>? =
-      SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime(result)
-
-    if p == nil {
-      return []
-    }
-
-    var ans: [SherpaOnnxOfflineSpeakerDiarizationSegmentWrapper] = []
-    for i in 0..<numSegments {
-      ans.append(
-        SherpaOnnxOfflineSpeakerDiarizationSegmentWrapper(
-          start: p![i].start, end: p![i].end, speaker: Int(p![i].speaker)))
-    }
-
-    SherpaOnnxOfflineSpeakerDiarizationDestroySegment(p)
-    SherpaOnnxOfflineSpeakerDiarizationDestroyResult(result)
-
-    return ans
-  }
-}
-
-class SherpaOnnxOnlineStreamWrapper {
-  /// A pointer to the underlying counterpart in C
-  let impl: OpaquePointer!
-  init(impl: OpaquePointer!) {
-    self.impl = impl
-  }
-
-  deinit {
-    if let impl {
-      SherpaOnnxDestroyOnlineStream(impl)
-    }
-  }
-
-  func acceptWaveform(samples: [Float], sampleRate: Int = 16000) {
-    SherpaOnnxOnlineStreamAcceptWaveform(impl, Int32(sampleRate), samples, Int32(samples.count))
-  }
-
-  func inputFinished() {
-    SherpaOnnxOnlineStreamInputFinished(impl)
-  }
-}
-
-class SherpaOnnxSpeakerEmbeddingExtractorWrapper {
-  /// A pointer to the underlying counterpart in C
-  let impl: OpaquePointer!
-
-  init(
-    config: UnsafePointer<SherpaOnnxSpeakerEmbeddingExtractorConfig>!
-  ) {
-    impl = SherpaOnnxCreateSpeakerEmbeddingExtractor(config)
-  }
-
-  deinit {
-    if let impl {
-      SherpaOnnxDestroySpeakerEmbeddingExtractor(impl)
-    }
-  }
-
-  var dim: Int {
-    return Int(SherpaOnnxSpeakerEmbeddingExtractorDim(impl))
-  }
-
-  func createStream() -> SherpaOnnxOnlineStreamWrapper {
-    let newStream = SherpaOnnxSpeakerEmbeddingExtractorCreateStream(impl)
-    return SherpaOnnxOnlineStreamWrapper(impl: newStream)
-  }
-
-  func isReady(stream: SherpaOnnxOnlineStreamWrapper) -> Bool {
-    return SherpaOnnxSpeakerEmbeddingExtractorIsReady(impl, stream.impl) == 1 ? true : false
-  }
-
-  func compute(stream: SherpaOnnxOnlineStreamWrapper) -> [Float] {
-    if !isReady(stream: stream) {
-      return []
-    }
-
-    let p = SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding(impl, stream.impl)
-
-    defer {
-      SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding(p)
-    }
-
-    return [Float](UnsafeBufferPointer(start: p, count: dim))
-  }
-}
-
-func sherpaOnnxOfflineSpeechDenoiserGtcrnModelConfig(model: String = "")
-  -> SherpaOnnxOfflineSpeechDenoiserGtcrnModelConfig
-{
-  return SherpaOnnxOfflineSpeechDenoiserGtcrnModelConfig(model: toCPointer(model))
-}
-
-func sherpaOnnxOfflineSpeechDenoiserDpdfNetModelConfig(model: String = "")
-  -> SherpaOnnxOfflineSpeechDenoiserDpdfNetModelConfig
-{
-  return SherpaOnnxOfflineSpeechDenoiserDpdfNetModelConfig(model: toCPointer(model))
-}
-
-func sherpaOnnxOfflineSpeechDenoiserModelConfig(
-  gtcrn: SherpaOnnxOfflineSpeechDenoiserGtcrnModelConfig =
-    sherpaOnnxOfflineSpeechDenoiserGtcrnModelConfig(),
-  dpdfnet: SherpaOnnxOfflineSpeechDenoiserDpdfNetModelConfig =
-    sherpaOnnxOfflineSpeechDenoiserDpdfNetModelConfig(),
-  numThreads: Int = 1,
-  provider: String = "cpu",
-  debug: Int = 0
-) -> SherpaOnnxOfflineSpeechDenoiserModelConfig {
-  return SherpaOnnxOfflineSpeechDenoiserModelConfig(
-    gtcrn: gtcrn,
-    num_threads: Int32(numThreads),
-    debug: Int32(debug),
-    provider: toCPointer(provider),
-    dpdfnet: dpdfnet
-  )
-}
-
-func sherpaOnnxOfflineSpeechDenoiserConfig(
-  model: SherpaOnnxOfflineSpeechDenoiserModelConfig =
-    sherpaOnnxOfflineSpeechDenoiserModelConfig()
-) -> SherpaOnnxOfflineSpeechDenoiserConfig {
-  return SherpaOnnxOfflineSpeechDenoiserConfig(
-    model: model)
-}
-
-class SherpaOnnxDenoisedAudioWrapper {
-  /// A pointer to the underlying counterpart in C
-  let audio: UnsafePointer<SherpaOnnxDenoisedAudio>!
-
-  init(audio: UnsafePointer<SherpaOnnxDenoisedAudio>!) {
-    self.audio = audio
-  }
-
-  deinit {
-    if let audio {
-      SherpaOnnxDestroyDenoisedAudio(audio)
-    }
-  }
-
-  var n: Int32 {
-    guard let audio else {
-      return 0
-    }
-    return audio.pointee.n
-  }
-
-  var sampleRate: Int32 {
-    guard let audio else {
-      return 0
-    }
-    return audio.pointee.sample_rate
-  }
-
-  var samples: [Float] {
-    guard let audio else {
-      return []
-    }
-
-    if let p = audio.pointee.samples {
-      var samples: [Float] = []
-      for index in 0..<n {
-        samples.append(p[Int(index)])
-      }
-      return samples
-    } else {
-      let samples: [Float] = []
-      return samples
-    }
-  }
-
-  func save(filename: String) -> Int32 {
-    guard let audio else {
-      return 0
-    }
-    return SherpaOnnxWriteWave(audio.pointee.samples, n, sampleRate, toCPointer(filename))
-  }
-}
-
-class SherpaOnnxOfflineSpeechDenoiserWrapper {
-  /// A pointer to the underlying counterpart in C
-  let impl: OpaquePointer!
-
-  /// Constructor taking a model config
-  init(
-    config: UnsafePointer<SherpaOnnxOfflineSpeechDenoiserConfig>!
-  ) {
-    impl = SherpaOnnxCreateOfflineSpeechDenoiser(config)
-  }
-
-  deinit {
-    if let impl {
-      SherpaOnnxDestroyOfflineSpeechDenoiser(impl)
-    }
-  }
-
-  func run(samples: [Float], sampleRate: Int) -> SherpaOnnxDenoisedAudioWrapper {
-    let audio: UnsafePointer<SherpaOnnxDenoisedAudio>? = SherpaOnnxOfflineSpeechDenoiserRun(
-      impl, samples, Int32(samples.count), Int32(sampleRate))
-
-    return SherpaOnnxDenoisedAudioWrapper(audio: audio)
-  }
-
-  var sampleRate: Int {
-    return Int(SherpaOnnxOfflineSpeechDenoiserGetSampleRate(impl))
-  }
-}
-
-func sherpaOnnxOnlineSpeechDenoiserConfig(
-  model: SherpaOnnxOfflineSpeechDenoiserModelConfig =
-    sherpaOnnxOfflineSpeechDenoiserModelConfig()
-) -> SherpaOnnxOnlineSpeechDenoiserConfig {
-  return SherpaOnnxOnlineSpeechDenoiserConfig(model: model)
-}
-
-class SherpaOnnxOnlineSpeechDenoiserWrapper {
-  let impl: OpaquePointer!
-
-  init(
-    config: UnsafePointer<SherpaOnnxOnlineSpeechDenoiserConfig>!
-  ) {
-    impl = SherpaOnnxCreateOnlineSpeechDenoiser(config)
-  }
-
-  deinit {
-    if let impl {
-      SherpaOnnxDestroyOnlineSpeechDenoiser(impl)
-    }
-  }
-
-  func run(samples: [Float], sampleRate: Int) -> SherpaOnnxDenoisedAudioWrapper {
-    let audio: UnsafePointer<SherpaOnnxDenoisedAudio>? = SherpaOnnxOnlineSpeechDenoiserRun(
-      impl, samples, Int32(samples.count), Int32(sampleRate))
-    return SherpaOnnxDenoisedAudioWrapper(audio: audio)
-  }
-
-  func flush() -> SherpaOnnxDenoisedAudioWrapper {
-    let audio: UnsafePointer<SherpaOnnxDenoisedAudio>? = SherpaOnnxOnlineSpeechDenoiserFlush(impl)
-    return SherpaOnnxDenoisedAudioWrapper(audio: audio)
-  }
-
-  func reset() {
-    SherpaOnnxOnlineSpeechDenoiserReset(impl)
-  }
-
-  var sampleRate: Int {
-    return Int(SherpaOnnxOnlineSpeechDenoiserGetSampleRate(impl))
-  }
-
-  var frameShiftInSamples: Int {
-    return Int(SherpaOnnxOnlineSpeechDenoiserGetFrameShiftInSamples(impl))
-  }
-}
-
-func getSherpaOnnxVersion() -> String {
-  return String(cString: SherpaOnnxGetVersionStr())
-}
-
-func getSherpaOnnxGitSha1() -> String {
-  return String(cString: SherpaOnnxGetGitSha1())
-}
-
-func getSherpaOnnxGitDate() -> String {
-  return String(cString: SherpaOnnxGetGitDate())
-}
-//---------------------------
-// Source separation
-//---------------------------
-
-struct AudioData {
-  private enum Storage {
-    case owned([Float])
-    case wrapped(ManagedWave)
-  }
-
-  private class ManagedWave {
-    let pointer: UnsafePointer<SherpaOnnxMultiChannelWave>
-    init(_ p: UnsafePointer<SherpaOnnxMultiChannelWave>) { self.pointer = p }
-    deinit { SherpaOnnxFreeMultiChannelWave(pointer) }
-  }
-
-  private let storage: Storage
-  let channelCount: Int
-  let samplesPerChannel: Int
-  let sampleRate: Int
-
-  init(samples: [Float], channelCount: Int, sampleRate: Int) {
-    self.storage = .owned(samples)
-    self.channelCount = channelCount
-    self.sampleRate = sampleRate
-    self.samplesPerChannel = channelCount > 0 ? samples.count / channelCount : 0
-  }
-
-  init?(filename: String) {
-    guard let ptr = SherpaOnnxReadWaveMultiChannel(filename) else { return nil }
-    self.storage = .wrapped(ManagedWave(ptr))
-    self.channelCount = Int(ptr.pointee.num_channels)
-    self.samplesPerChannel = Int(ptr.pointee.num_samples)
-    self.sampleRate = Int(ptr.pointee.sample_rate)
-  }
-
-  func withUnsafeBufferPointer<R>(_ body: (UnsafeBufferPointer<Float>) -> R) -> R {
-    switch storage {
-    case .owned(let array):
-      return array.withUnsafeBufferPointer(body)
-    case .wrapped(let managed):
-      let total = Int(managed.pointer.pointee.num_channels * managed.pointer.pointee.num_samples)
-      // Ensure we start from the first channel's pointer
-      return body(UnsafeBufferPointer(start: managed.pointer.pointee.samples[0], count: total))
-    }
-  }
-
-  @discardableResult
-  func save(to filename: String) -> Bool {
-    return withUnsafeBufferPointer { buf in
-      guard let base = buf.baseAddress else { return false }
-      // FIX: Explicitly type the array as Optional pointers to match C 'float* const*'
-      var ptrs: [UnsafePointer<Float>?] = (0..<channelCount).map { base + ($0 * samplesPerChannel) }
-
-      return SherpaOnnxWriteWaveMultiChannel(
-        &ptrs,
-        Int32(samplesPerChannel),
-        Int32(sampleRate),
-        Int32(channelCount),
-        filename
-      ) == 1
-    }
-  }
-}
-
-struct SourceSeparationConfig {
-  struct Spleeter {
-    var vocals: String
-    var accompaniment: String
-  }
-  struct Uvr { var model: String }
-
-  var spleeter: Spleeter?
-  var uvr: Uvr?
-  var numThreads: Int = 1
-  var debug: Bool = false
-  var provider: String = "cpu"
-
-  func withCConfig<R>(_ body: (UnsafePointer<SherpaOnnxOfflineSourceSeparationConfig>) -> R) -> R {
-    var cConfig = SherpaOnnxOfflineSourceSeparationConfig()
-    cConfig.model.num_threads = Int32(self.numThreads)
-    cConfig.model.debug = self.debug ? 1 : 0
-
-    var s: [String: [Int8]] = [:]
-    func b(_ k: String, _ v: String?) -> UnsafePointer<Int8>? {
-      guard let v = v else { return nil }
-      s[k] = Array(v.utf8CString)
-      return s[k]!.withUnsafeBufferPointer { $0.baseAddress }
-    }
-
-    cConfig.model.provider = b("provider", self.provider)
-    cConfig.model.spleeter.vocals = b("spleeter.vocals", self.spleeter?.vocals)
-    cConfig.model.spleeter.accompaniment = b("spleeter.accompaniment", self.spleeter?.accompaniment)
-    cConfig.model.uvr.model = b("uvr.model", self.uvr?.model)
-
-    return body(&cConfig)
-  }
-}
-
-class SourceSeparator {
-  private var engine: OpaquePointer?
-
-  init?(config: SourceSeparationConfig) {
-    self.engine = config.withCConfig { SherpaOnnxCreateOfflineSourceSeparation($0) }
-
-    if self.engine == nil { return nil }
-  }
-
-  deinit {
-    if let e = engine {
-      SherpaOnnxDestroyOfflineSourceSeparation(e)
-    }
-  }
-
-  func process(buffer: AudioData) -> [AudioData]? {
-    guard let engine = engine else { return nil }
-
-    return buffer.withUnsafeBufferPointer { flatBuf in
-      guard let base = flatBuf.baseAddress else { return nil }
-      var ptrs: [UnsafePointer<Float>?] = (0..<buffer.channelCount).map {
-        base + ($0 * buffer.samplesPerChannel)
-      }
-
-      guard
-        let raw = SherpaOnnxOfflineSourceSeparationProcess(
-          engine,
-          &ptrs,
-          Int32(buffer.channelCount),
-          Int32(buffer.samplesPerChannel),
-          Int32(buffer.sampleRate)
-        )
-      else { return nil }
-
-      let stemCount = Int(raw.pointee.num_stems)
-      let result = (0..<stemCount).map { i in
-        let stem = raw.pointee.stems[i]
-        let chs = Int(stem.num_channels)
-        let n = Int(stem.n)
-        var flat = [Float](repeating: 0, count: chs * n)
-
-        for c in 0..<chs {
-          if let src = stem.samples[c] {
-            let offset = c * n
-            flat.withUnsafeMutableBufferPointer { dest in
-              let destPtr = dest.baseAddress!.advanced(by: offset)
-              destPtr.initialize(from: src, count: n)
-            }
-          }
-        }
-        return AudioData(
-          samples: flat, channelCount: chs, sampleRate: Int(raw.pointee.sample_rate))
-      }
-
-      SherpaOnnxDestroySourceSeparationOutput(raw)
-      return result
-    }
-  }
 }
 
 #endif

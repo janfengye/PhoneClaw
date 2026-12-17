@@ -1,7 +1,8 @@
 import Foundation
 import CoreImage
+import PhoneClawCore
 
-#if canImport(FoundationModels)
+#if canImport(FoundationModels, _version: 2.0) && canImport(CoreAI)
 import FoundationModels
 
 @available(iOS 27.0, macOS 27.0, *)
@@ -32,9 +33,12 @@ final class FoundationModelsInferenceService: InferenceService {
         )
     }
 
+    @ObservationIgnored private let stateLock = NSLock()
     @ObservationIgnored private var session: LanguageModelSession?
     @ObservationIgnored private var liveSession: LanguageModelSession?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var activeStreamID: UUID?
+    @ObservationIgnored private var cancelledStreamIDs: Set<UUID> = []
     @ObservationIgnored private var loadedModelID: String?
     @ObservationIgnored private var liveSystemPrompt: String?
     @ObservationIgnored private var profileSessionCache: [String: LanguageModelSession] = [:]
@@ -70,8 +74,16 @@ final class FoundationModelsInferenceService: InferenceService {
     }
 
     func unload() {
-        streamTask?.cancel()
-        streamTask = nil
+        let existingTask = stateLock.withLock { () -> Task<Void, Never>? in
+            if let activeID = activeStreamID {
+                cancelledStreamIDs.insert(activeID)
+            }
+            let task = streamTask
+            streamTask = nil
+            activeStreamID = nil
+            return task
+        }
+        existingTask?.cancel()
         session = nil
         liveSession = nil
         profileSessionCache.removeAll(keepingCapacity: false)
@@ -82,9 +94,24 @@ final class FoundationModelsInferenceService: InferenceService {
     }
 
     func cancel() {
-        streamTask?.cancel()
-        streamTask = nil
-        isGenerating = false
+        let (existingTask, shouldClearImmediately) = stateLock.withLock { () -> (Task<Void, Never>?, Bool) in
+            if let activeID = activeStreamID {
+                cancelledStreamIDs.insert(activeID)
+            }
+            let task = streamTask
+            if task == nil {
+                activeStreamID = nil
+                return (nil, true)
+            }
+            return (task, false)
+        }
+        existingTask?.cancel()
+        // Only clear `isGenerating` immediately if no stream task is actively running;
+        // otherwise let the exiting stream task clear `isGenerating = false` right before finishing
+        // so `ModelRuntimeCoordinator` observes `needsStreamWait == true` until drain completes.
+        if shouldClearImmediately {
+            isGenerating = false
+        }
     }
 
     func enterLiveMode(systemPrompt: String?) async throws {
@@ -195,10 +222,23 @@ final class FoundationModelsInferenceService: InferenceService {
             return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
         }
 
+        let streamID = UUID()
+        let supersededTask = stateLock.withLock { () -> Task<Void, Never>? in
+            if let previousID = activeStreamID {
+                cancelledStreamIDs.insert(previousID)
+            }
+            let previousTask = streamTask
+            activeStreamID = streamID
+            streamTask = nil
+            return previousTask
+        }
+        supersededTask?.cancel()
+        isGenerating = true
+
         return AsyncThrowingStream { continuation in
             let task = Task { [weak self] in
                 guard let self else {
-                    continuation.finish()
+                    continuation.finish(throwing: CancellationError())
                     return
                 }
 
@@ -206,56 +246,109 @@ final class FoundationModelsInferenceService: InferenceService {
                 var firstChunkTime: Double?
                 var chunkCount = 0
                 var emitted = ""
+                var terminalError: Error?
+                var wasCancelled = false
 
-                self.isGenerating = true
+                func isStreamCancelledLocked() -> Bool {
+                    self.stateLock.withLock {
+                        self.cancelledStreamIDs.contains(streamID) || self.activeStreamID != streamID
+                    }
+                }
+
                 nativeToolBridge?.attach(continuation)
                 do {
-                    let stream = sourceSession.streamResponse(
-                        to: prompt,
-                        options: GenerationOptions(
-                            samplingMode: samplingMode,
-                            temperature: Double(self.samplingTemperature),
-                            maximumResponseTokens: self.maxOutputTokens,
-                            toolCallingMode: toolCallingMode
-                        ),
-                        contextOptions: ContextOptions(includeSchemaInPrompt: false),
-                        metadata: [
-                            "phoneclaw_component": "inference_service",
-                            "phoneclaw_backend": "foundation_models"
-                        ]
-                    )
+                    if Task.isCancelled || isStreamCancelledLocked() {
+                        wasCancelled = true
+                    } else {
+                        let stream = sourceSession.streamResponse(
+                            to: prompt,
+                            options: GenerationOptions(
+                                samplingMode: samplingMode,
+                                temperature: Double(self.samplingTemperature),
+                                maximumResponseTokens: self.maxOutputTokens,
+                                toolCallingMode: toolCallingMode
+                            ),
+                            contextOptions: ContextOptions(includeSchemaInPrompt: false),
+                            metadata: [
+                                "phoneclaw_component": "inference_service",
+                                "phoneclaw_backend": "foundation_models"
+                            ]
+                        )
 
-                    for try await snapshot in stream {
-                        if Task.isCancelled { break }
-                        let next = snapshot.content
-                        guard next.hasPrefix(emitted) else {
-                            // Consumers expect append-only deltas, so do not replay a revised snapshot.
+                        for try await snapshot in stream {
+                            if Task.isCancelled || isStreamCancelledLocked() {
+                                wasCancelled = true
+                                break
+                            }
+                            let next = snapshot.content
+                            guard next.hasPrefix(emitted) else {
+                                // Consumers expect append-only deltas, so do not replay a revised snapshot.
+                                emitted = next
+                                continue
+                            }
+                            let suffix = String(next.dropFirst(emitted.count))
                             emitted = next
-                            continue
+                            guard !suffix.isEmpty else { continue }
+                            if firstChunkTime == nil {
+                                firstChunkTime = (CFAbsoluteTimeGetCurrent() - start) * 1000
+                            }
+                            chunkCount += 1
+                            continuation.yield(suffix)
                         }
-                        let suffix = String(next.dropFirst(emitted.count))
-                        emitted = next
-                        guard !suffix.isEmpty else { continue }
-                        if firstChunkTime == nil {
-                            firstChunkTime = (CFAbsoluteTimeGetCurrent() - start) * 1000
-                        }
-                        chunkCount += 1
-                        continuation.yield(suffix)
                     }
-                    continuation.finish()
                 } catch {
-                    continuation.finish(throwing: error)
+                    if Task.isCancelled || error is CancellationError || isStreamCancelledLocked() {
+                        wasCancelled = true
+                    } else {
+                        terminalError = error
+                    }
                 }
 
                 let elapsed = CFAbsoluteTimeGetCurrent() - start
                 nativeToolBridge?.detach()
-                self.isGenerating = false
+                let (wasMarkedCancelled, ownsActiveStream) = self.stateLock.withLock { () -> (Bool, Bool) in
+                    let removedCancel = self.cancelledStreamIDs.remove(streamID) != nil
+                    let isOwner = self.activeStreamID == streamID
+                    if isOwner {
+                        self.activeStreamID = nil
+                        self.streamTask = nil
+                    }
+                    return (removedCancel, isOwner)
+                }
+                let cancelledFlag = wasCancelled || Task.isCancelled || wasMarkedCancelled
+                if ownsActiveStream {
+                    self.isGenerating = false
+                }
                 self.stats.ttftMs = firstChunkTime ?? 0
                 self.stats.totalChunks = chunkCount
                 self.stats.chunksPerSec = (elapsed > 0 && chunkCount > 0) ? Double(chunkCount) / elapsed : 0
+
+                if cancelledFlag {
+                    continuation.finish(throwing: CancellationError())
+                } else if let terminalError {
+                    continuation.finish(throwing: terminalError)
+                } else {
+                    continuation.finish()
+                }
             }
-            streamTask = task
-            continuation.onTermination = { _ in task.cancel() }
+            let shouldCancelImmediately = stateLock.withLock { () -> Bool in
+                if activeStreamID == streamID && !cancelledStreamIDs.contains(streamID) {
+                    streamTask = task
+                    return false
+                }
+                return true
+            }
+            if shouldCancelImmediately {
+                task.cancel()
+            }
+            continuation.onTermination = { [weak self] termination in
+                if case .cancelled = termination {
+                    self?.stateLock.withLock {
+                        _ = self?.cancelledStreamIDs.insert(streamID)
+                    }
+                }
+                task.cancel()
+            }
         }
     }
 
@@ -576,10 +669,19 @@ private struct PhoneClawFoundationModelsTool: Tool, @unchecked Sendable {
     }
 
     var parameters: GenerationSchema {
+        let descriptor = IOS27ToolSchemaBuilder.buildDescriptor(for: registeredTool.contractDescriptor)
+        let properties = descriptor.properties.map { spec in
+            DynamicGenerationSchema.Property(
+                name: spec.name,
+                description: spec.description,
+                schema: Self.dynamicSchema(for: spec.type, propertyName: spec.name),
+                isOptional: spec.isOptional
+            )
+        }
         let root = DynamicGenerationSchema(
-            name: Self.schemaName(for: registeredTool.name),
-            description: Self.schemaDescription(for: registeredTool),
-            properties: Self.schemaProperties(for: registeredTool)
+            name: descriptor.schemaName,
+            description: descriptor.schemaDescription,
+            properties: properties
         )
         return (try? GenerationSchema(root: root, dependencies: [])) ?? GeneratedContent.generationSchema
     }
@@ -590,92 +692,19 @@ private struct PhoneClawFoundationModelsTool: Tool, @unchecked Sendable {
         return Self.externalExecutionAcknowledgement(toolName: registeredTool.name)
     }
 
-    private static let schemaNamePrefix = "PhoneClawToolArguments_"
-
-    private static func schemaName(for rawName: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_"))
-        let cleaned = rawName.unicodeScalars.map { scalar in
-            allowed.contains(scalar) ? Character(scalar) : "_"
-        }
-        return schemaNamePrefix + String(cleaned)
-    }
-
-    private static func schemaDescription(for tool: RegisteredTool) -> String {
-        var parts = ["Arguments for \(tool.name). \(tool.parameters)"]
-        if !tool.requiredAnyOfParameters.isEmpty {
-            parts.append("At least one of these parameters should be present: \(tool.requiredAnyOfParameters.joined(separator: ", ")).")
-        }
-        return parts.joined(separator: " ")
-    }
-
-    private static func schemaProperties(for tool: RegisteredTool) -> [DynamicGenerationSchema.Property] {
-        if tool.isParameterless {
-            return []
-        }
-        if let jsonProperties = jsonParameterProperties(for: tool) {
-            return jsonProperties
-        }
-        return colonParameterProperties(for: tool)
-    }
-
-    private static func jsonParameterProperties(for tool: RegisteredTool) -> [DynamicGenerationSchema.Property]? {
-        guard let data = tool.parameters.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-
-        let properties = object.keys.sorted().compactMap { name -> DynamicGenerationSchema.Property? in
-            guard let spec = object[name] as? [String: Any] else { return nil }
-            let description = spec["description"] as? String
-            let typeName = (spec["type"] as? String) ?? "string"
-            let required = (spec["required"] as? Bool) ?? tool.requiredParameters.contains(name)
-            return DynamicGenerationSchema.Property(
-                name: name,
-                description: description,
-                schema: dynamicSchema(for: typeName, propertyName: name),
-                isOptional: !required
-            )
-        }
-        return properties.isEmpty ? nil : properties
-    }
-
-    private static func colonParameterProperties(for tool: RegisteredTool) -> [DynamicGenerationSchema.Property] {
-        let separators = CharacterSet(charactersIn: ",，;；\n")
-        return tool.parameters
-            .components(separatedBy: separators)
-            .compactMap { segment -> DynamicGenerationSchema.Property? in
-                let parts = segment.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-                guard parts.count == 2 else { return nil }
-                let name = parts[0]
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: " ", with: "_")
-                guard !name.isEmpty,
-                      name.range(of: #"^[A-Za-z_][A-Za-z0-9_-]*$"#, options: .regularExpression) != nil else {
-                    return nil
-                }
-                let description = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                return DynamicGenerationSchema.Property(
-                    name: name,
-                    description: description.isEmpty ? nil : description,
-                    schema: DynamicGenerationSchema(type: String.self),
-                    isOptional: !tool.requiredParameters.contains(name)
-                )
-            }
-    }
-
-    private static func dynamicSchema(for typeName: String, propertyName: String) -> DynamicGenerationSchema {
-        switch typeName.lowercased() {
-        case "boolean", "bool":
+    private static func dynamicSchema(for type: IOS27ToolSchemaFieldType, propertyName: String) -> DynamicGenerationSchema {
+        switch type {
+        case .boolean:
             return DynamicGenerationSchema(type: Bool.self)
-        case "integer", "int":
+        case .integer:
             return DynamicGenerationSchema(type: Int.self)
-        case "number", "double", "float":
+        case .number:
             return DynamicGenerationSchema(type: Double.self)
-        case "array":
+        case .array:
             return DynamicGenerationSchema(arrayOf: DynamicGenerationSchema(type: String.self))
-        case "object":
-            return DynamicGenerationSchema(name: schemaName(for: propertyName), properties: [])
-        default:
+        case .object:
+            return DynamicGenerationSchema(name: IOS27ToolSchemaBuilder.schemaName(for: propertyName), properties: [])
+        case .string:
             return DynamicGenerationSchema(type: String.self)
         }
     }
@@ -714,6 +743,99 @@ private enum FoundationModelsInferenceError: LocalizedError {
                 "Apple Foundation Models unavailable: \(reason)"
             )
         }
+    }
+}
+#elseif canImport(FoundationModels)
+// 标准 Xcode 26 SDK 兼容回退：SDK 可导入初代 FoundationModels，但尚无 iOS 27 / macOS 27 新增符号（如 ContextOptions、LanguageModelSession.Profile 等）。
+// 保留相同类型签名与 InferenceService 协议实现，确保 Xcode 26 与 Xcode 27 双 SDK 均零错误编译通过。
+@available(iOS 27.0, macOS 27.0, *)
+@Observable
+final class FoundationModelsInferenceService: InferenceService {
+    private(set) var isLoaded = false
+    private(set) var isLoading = false
+    private(set) var isGenerating = false
+    var statusMessage = ""
+    private(set) var stats = InferenceStats()
+
+    var samplingTopK: Int = 64
+    var samplingTopP: Float = 0.95
+    var samplingTemperature: Float = 0.7
+    var maxOutputTokens: Int = 1024
+
+    var activeCapabilities: ModelCapabilities? {
+        nil
+    }
+
+    init() {
+        stats.backend = "foundation-models"
+        statusMessage = tr(
+            "当前 SDK 不包含 iOS 27 Foundation Models 支持",
+            "Current SDK does not include iOS 27 Foundation Models support",
+            "現在の SDK には iOS 27 Foundation Models サポートが含まれていません"
+        )
+    }
+
+    func load(modelID: String) async throws {
+        _ = modelID
+        throw ModelBackendError.modelNotLoaded
+    }
+
+    func unload() {
+        isLoaded = false
+        isGenerating = false
+        statusMessage = ""
+    }
+
+    func cancel() {
+        isGenerating = false
+    }
+
+    func enterLiveMode(systemPrompt: String?) async throws {
+        _ = systemPrompt
+        throw ModelBackendError.modelNotLoaded
+    }
+
+    func exitLiveMode() async {}
+
+    func generate(prompt: String) -> AsyncThrowingStream<String, Error> {
+        _ = prompt
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
+    }
+
+    func generate(prompt: String, runtimeToolScope: RuntimeToolScope) -> AsyncThrowingStream<String, Error> {
+        _ = prompt
+        _ = runtimeToolScope
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
+    }
+
+    func generateRaw(text: String, images: [CIImage]) -> AsyncThrowingStream<String, Error> {
+        _ = text
+        _ = images
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
+    }
+
+    func generateMultimodal(
+        images: [CIImage],
+        audios: [AudioInput],
+        prompt: String,
+        systemPrompt: String
+    ) -> AsyncThrowingStream<String, Error> {
+        _ = images
+        _ = audios
+        _ = prompt
+        _ = systemPrompt
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
+    }
+
+    func generateLive(
+        prompt: String,
+        images: [CIImage],
+        audios: [AudioInput]
+    ) -> AsyncThrowingStream<String, Error> {
+        _ = prompt
+        _ = images
+        _ = audios
+        return AsyncThrowingStream { $0.finish(throwing: ModelBackendError.modelNotLoaded) }
     }
 }
 #endif

@@ -1,137 +1,15 @@
 import Foundation
+import PhoneClawCore
 
-enum DialogueAct: String {
-    case newTask = "new_task"
-    case continueTask = "continue_task"
-    case correctParameters = "correct_parameters"
-    case refreshResult = "refresh_result"
-    case verifyLastResult = "verify_last_result"
-    case explainLastResult = "explain_last_result"
-    case clarifyLastResult = "clarify_last_result"
-    case elaborateLastResult = "elaborate_last_result"
-    case transformLastResult = "transform_last_result"
-    case cancelOrReject = "cancel_or_reject"
-    case chitchat = "chitchat"
-
-    var allowsToolExecution: Bool {
-        switch self {
-        case .newTask, .continueTask, .correctParameters, .refreshResult:
-            return true
-        case .verifyLastResult, .explainLastResult, .clarifyLastResult, .elaborateLastResult, .transformLastResult, .cancelOrReject, .chitchat:
-            return false
-        }
-    }
-}
-
-struct DialogueActDecision {
-    let act: DialogueAct
-    let shouldExecuteTool: Bool
-    let targetPreviousResult: Bool
-    let confidence: Double?
-
-    var blocksToolExecution: Bool {
-        if !act.allowsToolExecution { return true }
-        return !shouldExecuteTool && targetPreviousResult
-    }
-}
-
-struct RecentToolObservation {
-    let toolName: String
-    let skillId: String?
-    let skillDisplayName: String
-    let summary: String
-    let detail: String
-}
-
-enum RecentContextArtifactKind: String {
-    case assistantAnswer = "assistant_answer"
-    case toolResult = "tool_result"
-    case imageAnswer = "image_answer"
-    case generatedContent = "generated_content"
-
+extension RecentContextArtifactKind {
     var displayLabel: String {
-        switch self {
-        case .assistantAnswer:
-            return tr("上一轮回答", "previous answer", "前回の回答")
-        case .toolResult:
-            return tr("上一轮工具结果", "previous tool result", "前回のツール結果")
-        case .imageAnswer:
-            return tr("上一轮图片回答", "previous image answer", "前回の画像回答")
-        case .generatedContent:
-            return tr("上一轮生成内容", "previous generated content", "前回の生成内容")
-        }
+        localizedDisplayLabel(for: PromptLocale.current.language)
     }
 }
 
-struct RecentContextArtifact {
-    let id: UUID
-    let kind: RecentContextArtifactKind
-    let sourceMessageID: UUID
-    let skillId: String?
-    let skillDisplayName: String?
-    let toolName: String?
-    let visibleAnswer: String?
-    let summary: String
-    let detail: String
-    let supportsRefresh: Bool
-    let createdAt: Date
-
-    init(
-        id: UUID,
-        kind: RecentContextArtifactKind,
-        skillId: String?,
-        skillDisplayName: String?,
-        toolName: String?,
-        visibleAnswer: String?,
-        summary: String,
-        detail: String,
-        supportsRefresh: Bool,
-        sourceMessageID: UUID? = nil,
-        createdAt: Date = Date()
-    ) {
-        self.id = id
-        self.kind = kind
-        self.sourceMessageID = sourceMessageID ?? id
-        self.skillId = skillId
-        self.skillDisplayName = skillDisplayName
-        self.toolName = toolName
-        self.visibleAnswer = visibleAnswer
-        self.summary = summary
-        self.detail = detail
-        self.supportsRefresh = supportsRefresh
-        self.createdAt = createdAt
-    }
-
+extension RecentContextArtifact {
     var sourceName: String {
-        if let skillDisplayName, !skillDisplayName.isEmpty {
-            return skillDisplayName
-        }
-        if let toolName, !toolName.isEmpty {
-            return toolName
-        }
-        return kind.displayLabel
-    }
-
-    var classifierSummary: String {
-        let normalizedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !normalizedSummary.isEmpty {
-            return normalizedSummary
-        }
-        return promptSummary
-    }
-
-    var promptSummary: String {
-        let normalizedAnswer = visibleAnswer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !normalizedAnswer.isEmpty {
-            return normalizedAnswer
-        }
-
-        let normalizedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !normalizedSummary.isEmpty {
-            return normalizedSummary
-        }
-
-        return detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        resolvedSourceName(language: PromptLocale.current.language)
     }
 }
 
@@ -186,31 +64,125 @@ extension AgentEngine {
     /// 认为用户在对同一个 skill 的多轮对话中做 follow-up, 继续路由到那个 skill。
     /// 这样 "明天下午14点的" 这种纯补全消息也能命中上一轮的 calendar skill,
     /// 避免落到 light 路径丢失 skill 能力。
+    private func textExcludingQuotedPayloads(_ text: String) -> String {
+        let chars = Array(text)
+        let count = chars.count
+        var output = ""
+        output.reserveCapacity(count)
+
+        func isASCIILetter(_ ch: Character) -> Bool {
+            guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else {
+                return false
+            }
+            return (scalar.value >= 65 && scalar.value <= 90) || (scalar.value >= 97 && scalar.value <= 122)
+        }
+
+        func closingDelimiter(for open: Character, at index: Int) -> Character? {
+            switch open {
+            case "\"":
+                return "\""
+            case "“":
+                return "”"
+            case "‘":
+                return "’"
+            case "「":
+                return "」"
+            case "『":
+                return "』"
+            case "'":
+                // 跳过英语缩写里的撇号（例如 what's / don't），仅识别独立的单引号起始符。
+                let prevIsLetter = index > 0 && isASCIILetter(chars[index - 1])
+                let nextIsLetter = (index + 1) < count && isASCIILetter(chars[index + 1])
+                if prevIsLetter && nextIsLetter {
+                    return nil
+                }
+                return "'"
+            default:
+                return nil
+            }
+        }
+
+        var i = 0
+        while i < count {
+            let ch = chars[i]
+            if let close = closingDelimiter(for: ch, at: i) {
+                var j = i + 1
+                var depth = 1
+                var matchedCloseIndex: Int?
+                while j < count {
+                    let cur = chars[j]
+                    if cur == "\\" && (ch == "\"" || ch == "'") && (j + 1) < count {
+                        j += 2
+                        continue
+                    }
+                    if ch != close && cur == ch {
+                        depth += 1
+                    } else if cur == close {
+                        if close == "'" {
+                            let prevIsLetter = j > 0 && isASCIILetter(chars[j - 1])
+                            let nextIsLetter = (j + 1) < count && isASCIILetter(chars[j + 1])
+                            if prevIsLetter && nextIsLetter {
+                                j += 1
+                                continue
+                            }
+                        }
+                        depth -= 1
+                        if depth == 0 {
+                            matchedCloseIndex = j
+                            break
+                        }
+                    }
+                    j += 1
+                }
+                if let endIdx = matchedCloseIndex {
+                    output.append(" ")
+                    i = endIdx + 1
+                    continue
+                }
+            }
+            output.append(ch)
+            i += 1
+        }
+        return output
+    }
+
+    private func definitionMatches(_ definition: SkillDefinition, in normalizedText: String) -> Bool {
+        let skillId = definition.id
+        let lowercasedNames = [
+            skillId.lowercased(),
+            definition.metadata.displayName.lowercased(),
+            definition.metadata.name.lowercased()
+        ]
+        if lowercasedNames.contains(where: { containsAsWord($0, in: normalizedText) }) {
+            return true
+        }
+        return definition.metadata.triggers.contains { trigger in
+            let normalizedTrigger = trigger.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            return !normalizedTrigger.isEmpty && containsAsWord(normalizedTrigger, in: normalizedText)
+        } || definition.metadata.allowedTools.contains { toolName in
+            containsAsWord(toolName.lowercased(), in: normalizedText)
+        }
+    }
+
     func matchedSkillIds(for userQuestion: String, allowSticky: Bool = true) -> [String] {
         let normalizedQuestion = userQuestion.lowercased()
         guard !normalizedQuestion.isEmpty else { return [] }
 
-        var matched: [String] = []
-        for entry in skillEntries where entry.isEnabled {
-            let skillId = entry.id
-            let lowercasedNames = [
-                skillId.lowercased(),
-                entry.name.lowercased()
-            ]
+        let definitions = skillRegistry.enabledDefinitions()
+        let outsideQuotes = textExcludingQuotedPayloads(normalizedQuestion)
+        let outsideMatches = definitions.compactMap { definition in
+            definitionMatches(definition, in: outsideQuotes) ? definition.id : nil
+        }
 
-            var isMatch = lowercasedNames.contains { containsAsWord($0, in: normalizedQuestion) }
-            if !isMatch,
-               let definition = skillRegistry.getDefinition(skillId) {
-                isMatch = definition.metadata.triggers.contains { trigger in
-                    let normalizedTrigger = trigger.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                    return !normalizedTrigger.isEmpty && containsAsWord(normalizedTrigger, in: normalizedQuestion)
-                } || definition.metadata.allowedTools.contains { toolName in
-                    containsAsWord(toolName.lowercased(), in: normalizedQuestion)
-                }
-            }
-
-            if isMatch {
-                matched.append(skillId)
+        // 若引号外已明确命中至少一个技能（例如 `Translate "开会" to English`、`把‘删除张总’翻译成英文`、
+        // `把“明天开会”复制到剪贴板`、`提醒我明天上午9点“给张总打电话”`），则引号内属于被变换或写入的字面负载，
+        // 不应误触发其他技能并劫持进多技能 Planner；仅当引号外无任何技能命中（如整句被粘贴在引号内）时才回退全文匹配。
+        var matched: [String]
+        if !outsideMatches.isEmpty {
+            matched = outsideMatches
+        } else {
+            matched = definitions.compactMap { definition in
+                definitionMatches(definition, in: normalizedQuestion) ? definition.id : nil
             }
         }
 
@@ -268,13 +240,13 @@ extension AgentEngine {
             // name 可能是 skill id (如 "calendar") 或 tool name (如 "calendar-create-event")。
             let asSkillId = skillRegistry.canonicalSkillId(for: name)
             if let def = skillRegistry.getDefinition(asSkillId),
-               def.isEnabled,
+               skillRegistry.isSkillEnabled(asSkillId),
                def.metadata.history.keepActiveSkill {
                 return asSkillId
             }
             if let skillId = skillRegistry.findSkillId(forTool: name),
                let def = skillRegistry.getDefinition(skillId),
-               def.isEnabled,
+               skillRegistry.isSkillEnabled(skillId),
                def.metadata.history.keepActiveSkill {
                 return skillId
             }
@@ -306,13 +278,14 @@ extension AgentEngine {
         }
 
         let canonicalSkillId = skillRegistry.canonicalSkillId(for: rawName)
-        if let definition = skillRegistry.getDefinition(canonicalSkillId), definition.isEnabled {
+        if let definition = skillRegistry.getDefinition(canonicalSkillId),
+           skillRegistry.isSkillEnabled(canonicalSkillId) {
             return (canonicalSkillId, definition.metadata.displayName, nil, true)
         }
 
         if let skillId = skillRegistry.findSkillId(forTool: rawName),
            let definition = skillRegistry.getDefinition(skillId),
-           definition.isEnabled {
+           skillRegistry.isSkillEnabled(skillId) {
             return (skillId, definition.metadata.displayName, rawName, true)
         }
 
@@ -530,74 +503,6 @@ extension AgentEngine {
         return nil
     }
 
-    func latestPriorToolObservation() -> RecentToolObservation? {
-        var skippedCurrentUser = false
-        var priorUserTurnsSeen = 0
-        for message in messages.reversed() {
-            if message.role == .user {
-                if !skippedCurrentUser {
-                    skippedCurrentUser = true
-                    continue
-                }
-                priorUserTurnsSeen += 1
-                if priorUserTurnsSeen > 3 {
-                    return nil
-                }
-                continue
-            }
-            guard skippedCurrentUser else { continue }
-            guard message.role == .skillResult,
-                  message.skillResultKind == .toolExecution,
-                  let toolName = message.skillName,
-                  !toolName.isEmpty else {
-                continue
-            }
-
-            let skillId = skillRegistry.findSkillId(forTool: toolName)
-                ?? skillRegistry.canonicalSkillId(for: toolName)
-            let resolvedSkillId = skillRegistry.getDefinition(skillId) == nil ? nil : skillId
-            let displayName = resolvedSkillId
-                .flatMap { skillRegistry.getDefinition($0)?.metadata.displayName }
-                ?? findDisplayName(for: toolName)
-            let canonical = canonicalToolResult(toolName: toolName, toolResult: message.content)
-            let normalizedSummary = canonical.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedDetail = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summary = normalizedSummary.isEmpty ? normalizedDetail : normalizedSummary
-            guard !summary.isEmpty else { continue }
-
-            return RecentToolObservation(
-                toolName: toolName,
-                skillId: resolvedSkillId,
-                skillDisplayName: displayName,
-                summary: summary,
-                detail: normalizedDetail
-            )
-        }
-        return nil
-    }
-
-    func classifyDialogueActForToolFollowUp(
-        userQuestion: String,
-        observation: RecentToolObservation
-    ) async -> DialogueActDecision? {
-        let artifact = RecentContextArtifact(
-            id: UUID(),
-            kind: .toolResult,
-            skillId: observation.skillId,
-            skillDisplayName: observation.skillDisplayName,
-            toolName: observation.toolName,
-            visibleAnswer: nil,
-            summary: observation.summary,
-            detail: observation.detail,
-            supportsRefresh: observation.skillId != nil
-        )
-        return await classifyContextOperation(
-            userQuestion: userQuestion,
-            artifact: artifact,
-            forcedAct: nil
-        )
-    }
-
     func classifyContextOperation(
         userQuestion: String,
         artifact: RecentContextArtifact,
@@ -638,67 +543,8 @@ extension AgentEngine {
 
     private func parseDialogueActDecision(_ rawValue: String) -> DialogueActDecision? {
         let cleaned = cleanOutput(rawValue)
-        guard let object = parseJSONObject(rawValue) ?? parseJSONObject(cleaned) else {
-            return nil
-        }
-
-        let rawAct = ((object["act"] as? String) ?? (object["dialogue_act"] as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-        guard let act = DialogueAct(rawValue: rawAct) else {
-            return nil
-        }
-
-        let target = ((object["target"] as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "-", with: "_")
-        let targetPrevious = target == "previous_result"
-            || target == "previous"
-            || target == "last_result"
-            || target == "last"
-        let shouldExecute = (object["should_execute_tool"] as? Bool) ?? act.allowsToolExecution
-        let confidence: Double?
-        if let value = object["confidence"] as? Double {
-            confidence = value
-        } else if let value = object["confidence"] as? NSNumber {
-            confidence = value.doubleValue
-        } else {
-            confidence = nil
-        }
-
-        return DialogueActDecision(
-            act: act,
-            shouldExecuteTool: shouldExecute,
-            targetPreviousResult: targetPrevious,
-            confidence: confidence
-        )
-    }
-
-    func answerFromPriorToolObservation(
-        userQuestion: String,
-        observation: RecentToolObservation,
-        decision: DialogueActDecision,
-        turnContext: GenerationTurnContext? = nil
-    ) async {
-        let artifact = RecentContextArtifact(
-            id: UUID(),
-            kind: .toolResult,
-            skillId: observation.skillId,
-            skillDisplayName: observation.skillDisplayName,
-            toolName: observation.toolName,
-            visibleAnswer: nil,
-            summary: observation.summary,
-            detail: observation.detail,
-            supportsRefresh: observation.skillId != nil
-        )
-        await answerFromPriorContextArtifact(
-            userQuestion: userQuestion,
-            artifact: artifact,
-            decision: decision,
-            turnContext: turnContext
-        )
+        return DialogueActDecision.parse(fromJSONString: rawValue)
+            ?? DialogueActDecision.parse(fromJSONString: cleaned)
     }
 
     func answerFromPriorContextArtifact(
@@ -733,15 +579,14 @@ extension AgentEngine {
         ))
         let msgIndex = messages.count - 1
 
-        if let turnContext {
-            markStreamingStarted(context: turnContext)
-        } else {
-            coordinator.currentTransaction?.begin()
-        }
         let contextSessionID = sessionStore.currentSessionID
         guard let rawReply = await streamLLM(prompt: prompt, msgIndex: msgIndex, images: [], turnContext: turnContext) else {
             guard sessionStore.currentSessionID == contextSessionID else {
                 abandonTurnIfOwner(turnContext, reason: "prior_context_session_changed")
+                return
+            }
+            guard isActiveTurnContinuationValid(turnContext, expectedSessionID: contextSessionID) else {
+                abandonTurnIfOwner(turnContext, reason: "prior_context_turn_inactive")
                 return
             }
             if messages.indices.contains(msgIndex) {
@@ -751,8 +596,8 @@ extension AgentEngine {
             finishTurn(context: turnContext)
             return
         }
-        guard sessionStore.currentSessionID == contextSessionID else {
-            abandonTurnIfOwner(turnContext, reason: "prior_context_session_changed")
+        guard isActiveTurnContinuationValid(turnContext, expectedSessionID: contextSessionID) else {
+            abandonTurnIfOwner(turnContext, reason: "prior_context_turn_inactive")
             return
         }
 
@@ -773,21 +618,6 @@ extension AgentEngine {
         finishTurn(context: turnContext)
     }
 
-    private func fallbackReplyForPriorToolObservation(_ observation: RecentToolObservation) -> String {
-        let artifact = RecentContextArtifact(
-            id: UUID(),
-            kind: .toolResult,
-            skillId: observation.skillId,
-            skillDisplayName: observation.skillDisplayName,
-            toolName: observation.toolName,
-            visibleAnswer: nil,
-            summary: observation.summary,
-            detail: observation.detail,
-            supportsRefresh: observation.skillId != nil
-        )
-        return fallbackReplyForPriorContextArtifact(artifact)
-    }
-
     private func fallbackReplyForPriorContextArtifact(_ artifact: RecentContextArtifact) -> String {
         let summary = artifact.promptSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         return tr(
@@ -802,7 +632,7 @@ extension AgentEngine {
         guard !trimmed.isEmpty else { return nil }
 
         let directSkillId = skillRegistry.canonicalSkillId(for: trimmed)
-        if skillEntries.contains(where: { $0.isEnabled && $0.id == directSkillId }) {
+        if skillRegistry.isSkillEnabled(directSkillId) {
             return directSkillId
         }
 
@@ -813,10 +643,10 @@ extension AgentEngine {
             arguments: [:]
         )
 
-        for entry in skillEntries where entry.isEnabled {
-            let toolNames = Set(registeredTools(for: entry.id).map(\.name))
+        for def in skillRegistry.enabledDefinitions() {
+            let toolNames = Set(registeredTools(for: def.id).map(\.name))
             if toolNames.contains(normalizedToolName) {
-                return entry.id
+                return def.id
             }
         }
 
@@ -874,25 +704,16 @@ extension AgentEngine {
     }
 
     private func shouldAttemptIOS27FoundationSkillRoute(for userQuestion: String) -> Bool {
-        let normalized = userQuestion
-            .lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return false }
-
-        return containsRegistryRouteSignal(normalized)
+        GuardedSkillRouter.shouldAttemptFoundationSkillRoute(
+            for: userQuestion,
+            hasEnabledCandidates: !enabledRouteSkillIDs().isEmpty,
+            isSystemModelAvailable: IOS27FoundationSkillRouter.isSystemModelAvailable
+        )
     }
 
     private func ios27FoundationSkillCandidates() -> [IOS27FoundationSkillCandidate] {
-        let enabled = enabledRouteSkillIDs()
-        return skillEntries.compactMap { entry in
-            guard entry.isEnabled,
-                  enabled.contains(entry.id),
-                  let definition = skillRegistry.getDefinition(entry.id),
-                  definition.isEnabled else {
-                return nil
-            }
-
-            let tools = registeredTools(for: entry.id).map { tool in
+        return skillRegistry.enabledDefinitions().map { definition in
+            let tools = registeredTools(for: definition.id).map { tool in
                 IOS27FoundationSkillToolCandidate(
                     name: tool.name,
                     description: tool.description,
@@ -902,45 +723,15 @@ extension AgentEngine {
             }
 
             return IOS27FoundationSkillCandidate(
-                id: entry.id,
-                displayName: entry.name,
-                description: entry.description,
-                type: entry.type.rawValue,
+                id: definition.id,
+                displayName: definition.metadata.displayName,
+                description: definition.metadata.description,
+                type: definition.metadata.type.rawValue,
                 triggers: definition.metadata.triggers,
                 exampleQueries: definition.metadata.examples.map(\.query),
                 tools: tools
             )
         }
-    }
-
-    private func containsRegistryRouteSignal(_ normalizedText: String) -> Bool {
-        for entry in skillEntries where entry.isEnabled {
-            guard let definition = skillRegistry.getDefinition(entry.id),
-                  definition.isEnabled else {
-                continue
-            }
-
-            let routeSignals = [
-                entry.id,
-                entry.name,
-                entry.description,
-                definition.metadata.name,
-                definition.metadata.localizedNameZh ?? ""
-            ]
-                + definition.metadata.triggers
-                + definition.metadata.examples.map(\.query)
-                + registeredTools(for: entry.id).map(\.name)
-
-            if routeSignals.contains(where: { signal in
-                let normalizedSignal = signal
-                    .lowercased()
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return !normalizedSignal.isEmpty && containsAsWord(normalizedSignal, in: normalizedText)
-            }) {
-                return true
-            }
-        }
-        return false
     }
 
     private func logIOS27FoundationRouteDiagnostics(_ result: IOS27FoundationSkillRouteResult) {
@@ -985,16 +776,7 @@ extension AgentEngine {
     }
 
     private func enabledRouteSkillIDs() -> Set<String> {
-        Set(
-            skillEntries.compactMap { entry -> String? in
-                guard entry.isEnabled,
-                      let definition = skillRegistry.getDefinition(entry.id),
-                      definition.isEnabled else {
-                    return nil
-                }
-                return entry.id
-            }
-        )
+        Set(skillRegistry.enabledDefinitions().map(\.id))
     }
 
     // MARK: - 模型意图路由
@@ -1031,23 +813,20 @@ extension AgentEngine {
     }
 
     private func skillIntentRoutingCandidates() -> (summary: String, ids: Set<String>) {
-        let entries = skillEntries.filter { entry in
-            entry.isEnabled
-        }
-        let lines = entries.map { entry in
-            let normalizedDescription = entry.description
+        let definitions = skillRegistry.enabledDefinitions()
+        let lines = definitions.map { definition in
+            let normalizedDescription = definition.metadata.description
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let type = entry.type.rawValue
-            let definition = skillRegistry.getDefinition(entry.id)
-            let triggers = definition?.metadata.triggers
+            let type = definition.metadata.type.rawValue
+            let triggers = definition.metadata.triggers
                 .prefix(8)
-                .joined(separator: ", ") ?? ""
-            let examples = definition?.metadata.examples
+                .joined(separator: ", ")
+            let examples = definition.metadata.examples
                 .map(\.query)
                 .prefix(3)
-                .joined(separator: " | ") ?? ""
-            let tools = registeredTools(for: entry.id)
+                .joined(separator: " | ")
+            let tools = registeredTools(for: definition.id)
                 .map(\.name)
                 .prefix(6)
                 .joined(separator: ", ")
@@ -1059,9 +838,9 @@ extension AgentEngine {
             ]
                 .compactMap { $0 }
                 .joined(separator: "; ")
-            return "- \(entry.id) [\(type)]: \(signals)"
+            return "- \(definition.id) [\(type)]: \(signals)"
         }
-        return (lines.joined(separator: "\n"), Set(entries.map(\.id)))
+        return (lines.joined(separator: "\n"), Set(definitions.map(\.id)))
     }
 
     private func parseNetworkIntentRoute(_ rawValue: String, candidateIds: Set<String>) -> String? {
@@ -1086,27 +865,5 @@ extension AgentEngine {
             }
         }
         return nil
-    }
-
-    // MARK: - 路由决策
-
-    func shouldUseToolingPrompt(for userQuestion: String) -> Bool {
-        let normalizedQuestion = userQuestion.lowercased()
-        guard !normalizedQuestion.isEmpty else { return false }
-        // 完全依赖 SKILL.md 的 triggers 字段，不再硬编任何领域关键词
-        return !matchedSkillIds(for: userQuestion).isEmpty
-    }
-
-    /// 纯函数：根据已计算的条件变量确定 processInput 的路由路径。
-    /// 可独立单元测试，也用于埋点日志。
-    static func decideRoute(
-        requiresMultimodal: Bool,
-        shouldUsePlanner: Bool,
-        shouldUseFullAgentPrompt: Bool
-    ) -> String {
-        if requiresMultimodal { return "vlm" }
-        if shouldUsePlanner { return "planner" }
-        if shouldUseFullAgentPrompt { return "agent" }
-        return "light"
     }
 }

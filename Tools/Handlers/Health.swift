@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawCore
 #if canImport(HealthKit)
 import HealthKit
 
@@ -19,6 +20,12 @@ enum HealthTools {
 
     /// HealthKit store 单例 — Apple 官方建议整个 app 只创建一个
     private static let store = HKHealthStore()
+    private static let authOverrideLock = NSLock()
+    private static var _readAuthorizationOverride: (@Sendable (Set<HKObjectType>) async -> String?)?
+    static var readAuthorizationOverride: (@Sendable (Set<HKObjectType>) async -> String?)? {
+        get { authOverrideLock.withLock { _readAuthorizationOverride } }
+        set { authOverrideLock.withLock { _readAuthorizationOverride = newValue } }
+    }
     static let readAuthorizationRequestedDefaultsKey = "PhoneClawHealthReadAuthorizationRequested"
 
     static var hasRequestedReadAuthorization: Bool {
@@ -55,10 +62,81 @@ enum HealthTools {
         return types
     }
 
-    private enum HealthQueryOutcome<Value> {
+    enum HealthQueryOutcome<Value> {
         case success(Value)
         case noData
         case failure(String)
+    }
+
+    struct DailyBucket: Sendable {
+        let startDate: Date
+        let sum: Double?
+    }
+
+    struct SleepStageEntry: Sendable {
+        let stage: String
+        let minutes: Int
+    }
+
+    struct WorkoutEntry: Sendable {
+        let type: String
+        let durationMin: Int
+        let calories: Int
+        let date: String
+    }
+
+    /// Thin query override for simulator white-box tests (never enabled in production).
+    struct QueryOverride: Sendable {
+        var quantitySum: (@Sendable (_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit, _ start: Date, _ end: Date) async -> HealthQueryOutcome<Double>)?
+        var dailyQuantityBuckets: (@Sendable (_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit, _ start: Date, _ predicateEnd: Date, _ enumerationEnd: Date, _ days: Int) async -> HealthQueryOutcome<[DailyBucket]>)?
+        var latestQuantity: (@Sendable (_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit, _ hoursBack: Int) async -> HealthQueryOutcome<Double>)?
+        var mostRecentQuantity: (@Sendable (_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit, _ daysBack: Int) async -> HealthQueryOutcome<(value: Double, date: Date)>)?
+        var sleepAnalysis: (@Sendable (_ start: Date, _ end: Date) async -> HealthQueryOutcome<[SleepStageEntry]>)?
+        var workouts: (@Sendable (_ start: Date, _ end: Date, _ limit: Int) async -> HealthQueryOutcome<[WorkoutEntry]>)?
+    }
+
+    private static var _queryOverride: QueryOverride?
+    static var queryOverride: QueryOverride? {
+        get { authOverrideLock.withLock { _queryOverride } }
+        set { authOverrideLock.withLock { _queryOverride = newValue } }
+    }
+
+    static func dailyStatisticsWindow(
+        days: Int,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (start: Date, predicateEnd: Date, enumerationEnd: Date) {
+        let dayCount = max(1, days)
+        let todayStart = calendar.startOfDay(for: now)
+        let start = calendar.date(byAdding: .day, value: -(dayCount - 1), to: todayStart) ?? todayStart
+        let nextDay = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+        let endOfToday = calendar.startOfDay(for: nextDay)
+        return (start: start, predicateEnd: endOfToday, enumerationEnd: todayStart)
+    }
+
+    static func buildDailyQuantityEntries(
+        from buckets: [DailyBucket],
+        window: (start: Date, predicateEnd: Date, enumerationEnd: Date)
+    ) -> HealthQueryOutcome<[(date: String, value: Double)]> {
+        var entries: [(date: String, value: Double)] = []
+        var hasAnySample = false
+        for bucket in buckets {
+            guard bucket.startDate >= window.start,
+                  bucket.startDate < window.predicateEnd,
+                  bucket.startDate <= window.enumerationEnd else {
+                continue
+            }
+            if let value = bucket.sum {
+                hasAnySample = true
+                entries.append((date: isoDateString(bucket.startDate), value: value))
+            } else {
+                entries.append((date: isoDateString(bucket.startDate), value: 0))
+            }
+        }
+        guard hasAnySample, !entries.isEmpty else {
+            return .noData
+        }
+        return .success(entries)
     }
 
     static func register(into registry: ToolRegistry) {
@@ -146,7 +224,7 @@ enum HealthTools {
     // - 授权失败 / 参数缺失 / Health 查询失败 = success=false
     // - HealthKit 底层问题在本文件内归一成 canonical failure, 不向上层抛 Swift error
 
-    private enum HealthMetric {
+    enum HealthMetric: Equatable {
         case activity
         case steps
         case distance
@@ -162,14 +240,12 @@ enum HealthTools {
 
         init(rawValue: String) {
             let normalized = HealthTools.normalizedHealthSelector(rawValue)
-            if normalized.contains("activity") || normalized.contains("exercise") || normalized.contains("运动") || normalized.contains("活動") || normalized.contains("活动") {
-                self = .activity
-            } else if normalized.contains("step") || normalized.contains("步") {
+            if normalized.contains("active_energy") || normalized.contains("activeenergy") || normalized.contains("calorie") || normalized.contains("kcal") || normalized.contains("卡路") || normalized.contains("千卡") || normalized.contains("熱量") || normalized.contains("热量") || normalized.contains("能量") || normalized.contains("エネルギー") {
+                self = .activeEnergy
+            } else if normalized.contains("step") || normalized.contains("步") || normalized.contains("歩") {
                 self = .steps
             } else if normalized.contains("distance") || normalized.contains("公里") || normalized.contains("距離") || normalized.contains("距离") {
                 self = .distance
-            } else if normalized.contains("active_energy") || normalized.contains("activeenergy") || normalized.contains("calorie") || normalized.contains("kcal") || normalized.contains("卡路") || normalized.contains("千卡") || normalized.contains("熱量") || normalized.contains("热量") || normalized.contains("能量") {
-                self = .activeEnergy
             } else if normalized.contains("sleep") || normalized.contains("睡") {
                 self = .sleep
             } else if normalized.contains("workout") || normalized.contains("fitness") || normalized.contains("training") || normalized.contains("健身") || normalized.contains("训练") || normalized.contains("訓練") {
@@ -182,6 +258,8 @@ enum HealthTools {
                 self = .heartRate
             } else if normalized.contains("weight") || normalized.contains("体重") || normalized.contains("體重") {
                 self = .weight
+            } else if normalized.contains("activity") || normalized.contains("exercise") || normalized.contains("运动") || normalized.contains("活動") || normalized.contains("活动") {
+                self = .activity
             } else if normalized.contains("report") || normalized.contains("summary") || normalized.contains("健康") || normalized.contains("health") {
                 self = .report
             } else {
@@ -190,7 +268,7 @@ enum HealthTools {
         }
     }
 
-    private enum HealthRange {
+    enum HealthRange: Equatable {
         case today
         case yesterday
         case lastNDays
@@ -207,16 +285,22 @@ enum HealthTools {
                 self = .unspecified
             } else if normalized.contains("yesterday") || normalized.contains("昨天") || normalized.contains("昨日") {
                 self = .yesterday
-            } else if normalized.contains("last_n") || normalized.contains("range") || normalized.contains("最近") || normalized.contains("這幾") || normalized.contains("这几") {
-                self = .lastNDays
-            } else if normalized.contains("week") || normalized.contains("本周") || normalized.contains("週") || normalized.contains("周") || normalized.contains("週間") {
-                self = .week
-            } else if normalized.contains("month") || normalized.contains("月") {
-                self = .month
             } else if normalized.contains("last_night") || normalized.contains("昨晚") || normalized.contains("昨夜") {
                 self = .lastNight
             } else if normalized.contains("latest") || normalized.contains("最新") || normalized.contains("最近一次") {
                 self = .latest
+            } else if normalized.contains("week") || normalized.contains("本周") || normalized.contains("週") || normalized.contains("周") || normalized.contains("週間") {
+                self = .week
+            } else if normalized.contains("month") || normalized.contains("月") {
+                self = .month
+            } else if normalized.contains("last_n")
+                || normalized.contains("range")
+                || normalized.contains("這幾")
+                || normalized.contains("这几")
+                || normalized.contains("最近几")
+                || normalized.contains("最近幾")
+                || normalized.range(of: #"(?:最近|过去|過去|近|last_?|past_?)\d+_?(?:天|日|days?)"#, options: .regularExpression) != nil {
+                self = .lastNDays
             } else if normalized.contains("recent") || normalized.contains("最近") {
                 self = .recent
             } else if normalized.contains("today") || normalized.contains("今天") || normalized.contains("今日") {
@@ -236,7 +320,7 @@ enum HealthTools {
         }
     }
 
-    private struct HealthQueryRequest {
+    struct HealthQueryRequest {
         let metric: HealthMetric
         let range: HealthRange
         let days: Int
@@ -245,8 +329,9 @@ enum HealthTools {
         init(args: [String: Any]) {
             metric = HealthMetric(rawValue: HealthTools.stringArg(args, keys: ["metric", "type", "item", "query"]))
             range = HealthRange(rawValue: HealthTools.stringArg(args, keys: ["range", "period", "time_range", "timeRange"]))
-            days = HealthTools.healthDays(from: args, defaultValue: 7, maximum: 90)
-            hasExplicitDays = args["days"] != nil
+            let parsedDays = HealthTools.explicitDays(from: args)
+            days = max(1, min(90, parsedDays ?? 7))
+            hasExplicitDays = parsedDays != nil
         }
     }
 
@@ -453,7 +538,7 @@ enum HealthTools {
         ) {
         case .success(let steps):
             let rounded = Int(steps.rounded())
-            let summary = singleDayStepsSummary(periodZh: "今天", periodEn: "Today", steps: rounded)
+            let summary = singleDayStepsSummary(periodZh: "今天", periodEn: "Today", periodJa: "今日", steps: rounded)
             return healthSuccess(
                 summary: summary,
                 extras: ["steps": rounded, "unit": tr("步", "steps", "歩"), "date": isoDateString(now)]
@@ -477,7 +562,7 @@ enum HealthTools {
         ) {
         case .success(let steps):
             let rounded = Int(steps.rounded())
-            let summary = singleDayStepsSummary(periodZh: "昨天", periodEn: "Yesterday", steps: rounded)
+            let summary = singleDayStepsSummary(periodZh: "昨天", periodEn: "Yesterday", periodJa: "昨日", steps: rounded)
             return healthSuccess(
                 summary: summary,
                 extras: ["steps": rounded, "unit": tr("步", "steps", "歩"), "date": isoDateString(yesterdayStart)]
@@ -760,14 +845,8 @@ enum HealthTools {
         }
     }
 
-    private static func healthReportWeekCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
-        try await healthReportRangeCanonical(["days": 7])
-    }
-
     private static func healthReportRangeCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
-        let rawDays = (args["days"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requestedDays = (args["days"] as? Int) ?? rawDays.flatMap(Int.init) ?? 7
-        let days = max(1, min(90, requestedDays))
+        let days = healthDays(from: args, defaultValue: 7, maximum: 90)
 
         if let err = await requestAllReadAuthorization() {
             return healthFailure(
@@ -991,9 +1070,8 @@ enum HealthTools {
         return healthSuccess(summary: summary, extras: extras)
     }
 
-    private static func stepsRangeCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
-        let rawDays = (args["days"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let days = (args["days"] as? Int) ?? rawDays.flatMap(Int.init) else {
+    static func stepsRangeCanonical(_ args: [String: Any]) async throws -> CanonicalToolResult {
+        guard let days = explicitDays(from: args) else {
             return healthFailure(
                 summary: tr("请告诉我查询最近几天，1 到 30 天。", "Please tell me how many days to query, between 1 and 30.", "直近何日分を照会するか教えてください、1～30日。"),
                 detail: tr("缺少 days 参数 (1-30 的整数)", "Missing `days` parameter (integer 1-30)", "days パラメータがありません (1-30 の整数)"),
@@ -1030,6 +1108,9 @@ enum HealthTools {
     /// 请求读取权限并验证设备支持。
     /// 返回 nil 表示请求成功发起; 这不等价于系统一定会返回读结果。
     static func requestReadAuth(for types: Set<HKObjectType>) async -> String? {
+        if let override = readAuthorizationOverride {
+            return await override(types)
+        }
         guard HKHealthStore.isHealthDataAvailable() else {
             return tr("设备不支持 HealthKit", "This device does not support HealthKit", "このデバイスは HealthKit に対応していません")
         }
@@ -1046,7 +1127,7 @@ enum HealthTools {
         await requestReadAuth(for: defaultReadTypes)
     }
 
-    private static func isHealthNoDataError(_ error: Error) -> Bool {
+    static func isHealthNoDataError(_ error: Error) -> Bool {
         let nsError = error as NSError
         if nsError.code == HKError.Code.errorNoData.rawValue {
             return true
@@ -1066,6 +1147,9 @@ enum HealthTools {
         if let err = await requestReadAuth(for: [qType]) {
             PCLog.error("health_auth_failed", detail: "type=\(identifier.rawValue) error=\(err)")
             return .failure(err)
+        }
+        if let handler = queryOverride?.quantitySum {
+            return await handler(identifier, unit, start, end)
         }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<Double>, Never>) in
             let predicate = HKQuery.predicateForSamples(
@@ -1113,22 +1197,28 @@ enum HealthTools {
             PCLog.error("health_auth_failed", detail: "type=\(identifier.rawValue) error=\(err)")
             return .failure(err)
         }
-        let cal = Calendar.current
-        let now = Date()
-        let dayCount = max(1, days)
-        let endOfToday = cal.startOfDay(for: cal.date(byAdding: .day, value: 1, to: now)!)
-        let start = cal.date(byAdding: .day, value: -(dayCount - 1), to: cal.startOfDay(for: now))!
+        let window = dailyStatisticsWindow(days: days)
+        if let handler = queryOverride?.dailyQuantityBuckets {
+            switch await handler(identifier, unit, window.start, window.predicateEnd, window.enumerationEnd, max(1, days)) {
+            case .success(let buckets):
+                return buildDailyQuantityEntries(from: buckets, window: window)
+            case .noData:
+                return .noData
+            case .failure(let error):
+                return .failure(error)
+            }
+        }
         let interval = DateComponents(day: 1)
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<[(date: String, value: Double)]>, Never>) in
             let predicate = HKQuery.predicateForSamples(
-                withStart: start, end: endOfToday, options: .strictStartDate
+                withStart: window.start, end: window.predicateEnd, options: .strictStartDate
             )
             let query = HKStatisticsCollectionQuery(
                 quantityType: qType,
                 quantitySamplePredicate: predicate,
                 options: .cumulativeSum,
-                anchorDate: start,
+                anchorDate: window.start,
                 intervalComponents: interval
             )
             query.initialResultsHandler = { _, results, error in
@@ -1150,12 +1240,14 @@ enum HealthTools {
                     continuation.resume(returning: .failure(tr("Health 查询没有返回结果", "Health query returned no results", "ヘルスケアのクエリが結果を返しませんでした")))
                     return
                 }
-                var entries: [(date: String, value: Double)] = []
-                results.enumerateStatistics(from: start, to: endOfToday) { stat, _ in
-                    let val = stat.sumQuantity()?.doubleValue(for: unit) ?? 0
-                    entries.append((date: isoDateString(stat.startDate), value: val))
+                var buckets: [DailyBucket] = []
+                results.enumerateStatistics(from: window.start, to: window.enumerationEnd) { stat, _ in
+                    buckets.append(DailyBucket(
+                        startDate: stat.startDate,
+                        sum: stat.sumQuantity()?.doubleValue(for: unit)
+                    ))
                 }
-                continuation.resume(returning: .success(entries))
+                continuation.resume(returning: buildDailyQuantityEntries(from: buckets, window: window))
             }
             store.execute(query)
         }
@@ -1174,6 +1266,9 @@ enum HealthTools {
         if let err = await requestReadAuth(for: [qType]) {
             PCLog.error("health_auth_failed", detail: "type=\(identifier.rawValue) error=\(err)")
             return .failure(err)
+        }
+        if let handler = queryOverride?.latestQuantity {
+            return await handler(identifier, unit, hoursBack)
         }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<Double>, Never>) in
             let now = Date()
@@ -1223,6 +1318,9 @@ enum HealthTools {
         if let err = await requestReadAuth(for: [qType]) {
             PCLog.error("health_auth_failed", detail: "type=\(identifier.rawValue) error=\(err)")
             return .failure(err)
+        }
+        if let handler = queryOverride?.mostRecentQuantity {
+            return await handler(identifier, unit, daysBack)
         }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<(value: Double, date: Date)>, Never>) in
             let now = Date()
@@ -1274,6 +1372,16 @@ enum HealthTools {
             PCLog.error("health_auth_failed", detail: "type=sleepAnalysis error=\(err)")
             return .failure(err)
         }
+        if let handler = queryOverride?.sleepAnalysis {
+            switch await handler(start, end) {
+            case .success(let entries):
+                return .success(entries.map { (stage: $0.stage, minutes: $0.minutes) })
+            case .noData:
+                return .noData
+            case .failure(let error):
+                return .failure(error)
+            }
+        }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<[(stage: String, minutes: Int)]>, Never>) in
             let predicate = HKQuery.predicateForSamples(
                 withStart: start, end: end, options: .strictStartDate
@@ -1314,12 +1422,13 @@ enum HealthTools {
                     let stage: String
                     if #available(iOS 16.0, *) {
                         switch HKCategoryValueSleepAnalysis(rawValue: s.value) {
-                        case .inBed:        stage = "inBed"
-                        case .asleepCore:   stage = "core"
-                        case .asleepDeep:   stage = "deep"
-                        case .asleepREM:    stage = "REM"
-                        case .awake:        stage = "awake"
-                        default:            stage = "unknown"
+                        case .inBed:             stage = "inBed"
+                        case .asleepUnspecified: stage = "asleep"
+                        case .asleepCore:        stage = "core"
+                        case .asleepDeep:        stage = "deep"
+                        case .asleepREM:         stage = "REM"
+                        case .awake:             stage = "awake"
+                        default:                 stage = "unknown"
                         }
                     } else {
                         switch HKCategoryValueSleepAnalysis(rawValue: s.value) {
@@ -1347,6 +1456,16 @@ enum HealthTools {
         if let err = await requestReadAuth(for: [workoutType]) {
             PCLog.error("health_auth_failed", detail: "type=workout error=\(err)")
             return .failure(err)
+        }
+        if let handler = queryOverride?.workouts {
+            switch await handler(start, end, limit) {
+            case .success(let entries):
+                return .success(entries.map { (type: $0.type, durationMin: $0.durationMin, calories: $0.calories, date: $0.date) })
+            case .noData:
+                return .noData
+            case .failure(let error):
+                return .failure(error)
+            }
         }
         return await withCheckedContinuation { (continuation: CheckedContinuation<HealthQueryOutcome<[(type: String, durationMin: Int, calories: Int, date: String)]>, Never>) in
             let predicate = HKQuery.predicateForSamples(
@@ -1405,15 +1524,15 @@ enum HealthTools {
         return f.string(from: date)
     }
 
-    private static func roundedOneDecimal(_ value: Double) -> Double {
+    static func roundedOneDecimal(_ value: Double) -> Double {
         (value * 10).rounded() / 10
     }
 
-    private static func formatOneDecimal(_ value: Double) -> String {
+    static func formatOneDecimal(_ value: Double) -> String {
         String(format: "%.1f", value)
     }
 
-    private static func stringArg(_ args: [String: Any], keys: [String]) -> String {
+    static func stringArg(_ args: [String: Any], keys: [String]) -> String {
         for key in keys {
             if let value = args[key] as? String {
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1425,7 +1544,7 @@ enum HealthTools {
         return ""
     }
 
-    private static func normalizedHealthSelector(_ value: String) -> String {
+    static func normalizedHealthSelector(_ value: String) -> String {
         value
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -1433,17 +1552,31 @@ enum HealthTools {
             .replacingOccurrences(of: " ", with: "_")
     }
 
-    private static func healthDays(
+    static func explicitDays(from args: [String: Any]) -> Int? {
+        guard let value = args["days"] else { return nil }
+        if value is Bool { return nil }
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return nil
+        }
+        if let intValue = value as? Int {
+            return intValue
+        }
+        if let rawString = value as? String {
+            return Int(rawString.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    static func healthDays(
         from args: [String: Any],
         defaultValue: Int,
         maximum: Int
     ) -> Int {
-        let rawDays = (args["days"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requestedDays = (args["days"] as? Int) ?? rawDays.flatMap(Int.init) ?? defaultValue
+        let requestedDays = explicitDays(from: args) ?? defaultValue
         return max(1, min(maximum, requestedDays))
     }
 
-    private static func minutesText(_ minutes: Int) -> String {
+    static func minutesText(_ minutes: Int) -> String {
         let hours = minutes / 60
         let mins = minutes % 60
         if LanguageService.shared.current.isChinese {
@@ -1464,7 +1597,7 @@ enum HealthTools {
         return "\(mins) min"
     }
 
-    private static func totalAsleepMinutes(in stages: [(stage: String, minutes: Int)]) -> Int {
+    static func totalAsleepMinutes(in stages: [(stage: String, minutes: Int)]) -> Int {
         stages.reduce(0) { total, entry in
             let isAsleep = entry.stage == "asleep"
                 || entry.stage == "core"
@@ -1474,7 +1607,7 @@ enum HealthTools {
         }
     }
 
-    private static func healthRangeAdvice(
+    static func healthRangeAdvice(
         stepAverage: Int?,
         sleepAverage: Int?,
         workoutCount: Int?
@@ -1491,7 +1624,7 @@ enum HealthTools {
         return tr("整体节奏可以，继续保持并关注趋势变化。", "The overall rhythm looks fine; keep it up and watch the trend.", "全体的なペースは良好です。この調子を保ちつつ、傾向の変化に注目しましょう。")
     }
 
-    private static func healthSuccess(
+    static func healthSuccess(
         summary: String,
         extras: [String: Any] = [:]
     ) -> CanonicalToolResult {
@@ -1509,7 +1642,7 @@ enum HealthTools {
         )
     }
 
-    private static func healthEmpty(
+    static func healthEmpty(
         summary: String,
         extras: [String: Any] = [:]
     ) -> CanonicalToolResult {
@@ -1518,7 +1651,7 @@ enum HealthTools {
         return healthSuccess(summary: summary, extras: extras)
     }
 
-    private static func healthFailure(
+    static func healthFailure(
         summary: String,
         detail: String,
         errorCode: String
@@ -1540,7 +1673,7 @@ enum HealthTools {
         )
     }
 
-    private static func healthPhoneGroundMetadata(status: String) -> [String: Any] {
+    static func healthPhoneGroundMetadata(status: String) -> [String: Any] {
         [
             "version": "phoneground_v0",
             "evidence_type": PhoneGroundEvidenceType.health.rawValue,
@@ -1551,7 +1684,7 @@ enum HealthTools {
         ]
     }
 
-    private static func healthEvidencePack(
+    static func healthEvidencePack(
         summary: String,
         extras: [String: Any],
         status: String
@@ -1580,7 +1713,7 @@ enum HealthTools {
         ]
     }
 
-    private static func stepsNoDataResult(
+    static func stepsNoDataResult(
         periodDescription: String,
         extras: [String: Any] = [:]
     ) -> CanonicalToolResult {
@@ -1590,7 +1723,7 @@ enum HealthTools {
         )
     }
 
-    private static func stepsFailureResult(_ detail: String) -> CanonicalToolResult {
+    static func stepsFailureResult(_ detail: String) -> CanonicalToolResult {
         healthFailure(
             summary: tr("无法读取步数数据。请确认健康权限已开启。", "Unable to read step data. Please make sure Health permission is enabled.", "歩数データを読み取れません。ヘルスケアの権限が有効になっているか確認してください。"),
             detail: tr("读取步数失败：\(detail)", "Failed to read steps: \(detail)", "歩数の読み取りに失敗：\(detail)"),
@@ -1598,42 +1731,47 @@ enum HealthTools {
         )
     }
 
-    private static func singleDayStepsSummary(periodZh: String, periodEn: String, steps: Int) -> String {
-        let (zhComment, enComment) = stepsActivityComment(for: steps)
-        if LanguageService.shared.current.isChinese {
-            return "\(periodZh)走了 \(steps) 步，\(zhComment)"
-        }
-        return "\(periodEn), you walked \(steps) steps. \(enComment)"
+    static func singleDayStepsSummary(periodZh: String, periodEn: String, periodJa: String, steps: Int) -> String {
+        let (zhComment, enComment, jaComment) = stepsActivityComment(for: steps)
+        return tr(
+            "\(periodZh)走了 \(steps) 步，\(zhComment)",
+            "\(periodEn), you walked \(steps) steps. \(enComment)",
+            "\(periodJa)は \(steps) 歩歩きました。\(jaComment)"
+        )
     }
 
-    private static func stepsRangeSummary(days: Int, total: Int, average: Int) -> String {
-        let (zhComment, enComment) = stepsActivityComment(for: average)
-        if LanguageService.shared.current.isChinese {
-            return "最近 \(days) 天共走了 \(total) 步，日均 \(average) 步，\(zhComment)"
-        }
-        return "Over the past \(days) days, you walked \(total) steps, averaging \(average) per day. \(enComment)"
+    static func stepsRangeSummary(days: Int, total: Int, average: Int) -> String {
+        let (zhComment, enComment, jaComment) = stepsActivityComment(for: average)
+        return tr(
+            "最近 \(days) 天共走了 \(total) 步，日均 \(average) 步，\(zhComment)",
+            "Over the past \(days) days, you walked \(total) steps, averaging \(average) per day. \(enComment)",
+            "直近 \(days) 日間で合計 \(total) 歩、1日平均 \(average) 歩歩きました。\(jaComment)"
+        )
     }
 
-    private static func stepsActivityComment(for steps: Int) -> (zh: String, en: String) {
+    static func stepsActivityComment(for steps: Int) -> (zh: String, en: String, ja: String) {
         if steps < 3_000 {
             return (
                 "活动量偏少。可以出去散散步。",
-                "Activity is on the low side. A short walk may help."
+                "Activity is on the low side. A short walk may help.",
+                "活動量はやや少なめです。少し散歩するのもおすすめです。"
             )
         }
         if steps < 8_000 {
             return (
                 "活动量一般。",
-                "Activity is about average."
+                "Activity is about average.",
+                "活動量は標準的です。"
             )
         }
         return (
             "活动量不错。",
-            "Nice activity level."
+            "Nice activity level.",
+            "十分な活動量です。"
         )
     }
 
-    private static func workoutActivityName(_ type: HKWorkoutActivityType) -> String {
+    static func workoutActivityName(_ type: HKWorkoutActivityType) -> String {
         switch type {
         case .running:              return tr("跑步", "Running", "ランニング")
         case .walking:              return tr("步行", "Walking", "ウォーキング")

@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreImage
+import PhoneClawCore
 
 enum LiveIncompleteTurnType: Equatable {
     case short
@@ -47,41 +48,46 @@ struct LiveTurnCompletionParser {
         case .awaitingMarker:
             bufferedText += incoming
 
-            if bufferedText.contains("○") {
+            let candidates: [(index: String.Index, marker: Character)] = [
+                bufferedText.firstIndex(of: "✓").map { ($0, "✓") },
+                bufferedText.firstIndex(of: "○").map { ($0, "○") },
+                bufferedText.firstIndex(of: "◐").map { ($0, "◐") },
+            ].compactMap { $0 }
+
+            guard let earliest = candidates.min(by: { $0.index < $1.index }) else {
+                return LiveTurnCompletionParseResult()
+            }
+
+            switch earliest.marker {
+            case "○":
                 state = .suppressed(.short)
                 bufferedText = ""
                 return LiveTurnCompletionParseResult(
                     markerText: "○",
                     incompleteType: .short
                 )
-            }
-
-            if bufferedText.contains("◐") {
+            case "◐":
                 state = .suppressed(.long)
                 bufferedText = ""
                 return LiveTurnCompletionParseResult(
                     markerText: "◐",
                     incompleteType: .long
                 )
-            }
+            default:
+                let afterMarker = bufferedText.index(after: earliest.index)
+                var speakable = String(bufferedText[afterMarker...])
+                if speakable.first == " " {
+                    speakable.removeFirst()
+                }
 
-            guard let markerIndex = bufferedText.firstIndex(of: "✓") else {
-                return LiveTurnCompletionParseResult()
+                bufferedText = ""
+                sawCompleteMarker = true
+                state = .complete
+                return LiveTurnCompletionParseResult(
+                    speakableText: speakable,
+                    markerText: "✓"
+                )
             }
-
-            let afterMarker = bufferedText.index(after: markerIndex)
-            var speakable = String(bufferedText[afterMarker...])
-            if speakable.first == " " {
-                speakable.removeFirst()
-            }
-
-            bufferedText = ""
-            sawCompleteMarker = true
-            state = .complete
-            return LiveTurnCompletionParseResult(
-                speakableText: speakable,
-                markerText: "✓"
-            )
         }
     }
 
@@ -112,6 +118,7 @@ struct LiveTurnCompletionParser {
 // Metrics: structured per-turn LiveTurnMetrics with E2E breakdown
 
 @Observable
+@MainActor
 class LiveModeEngine {
 
     enum State: String {
@@ -159,7 +166,24 @@ class LiveModeEngine {
 
     // MARK: - Turn Controller
 
-    private let turnController = VoiceTurnController()
+    private let turnController: VoiceTurnController
+
+    @ObservationIgnored var asrTranscribeOverride: (([Float]) async -> String)?
+    @ObservationIgnored var asrBeginStreamingOverride: (() -> Void)?
+    @ObservationIgnored var asrAppendStreamingOverride: (([Float]) -> ASRService.StreamingResult)?
+    @ObservationIgnored var asrEndStreamingOverride: (() -> ASRService.StreamingResult)?
+    @ObservationIgnored var asrCancelStreamingOverride: (() -> Void)?
+    @ObservationIgnored var ttsEnqueueOverride: ((String, UInt64) async -> Void)?
+    @ObservationIgnored var ttsWaitUntilDoneOverride: (() async -> Void)?
+    @ObservationIgnored var ttsResetOverride: (() async -> Void)?
+    @ObservationIgnored var ttsFlushOverride: (() async -> Void)?
+    @ObservationIgnored var incompleteTurnTimeoutOverride: ((LiveIncompleteTurnType) -> TimeInterval)?
+    @ObservationIgnored var headroomProvider: () -> Int = { MemoryStats.headroomMB }
+    @ObservationIgnored var liveModelsAvailableProvider: () -> Bool = { LiveModelDefinition.isAvailable }
+
+    init(turnController: VoiceTurnController = VoiceTurnController()) {
+        self.turnController = turnController
+    }
 
     // MARK: - Pipecat-style Interruption State
 
@@ -171,11 +195,6 @@ class LiveModeEngine {
     private var isPreviewingCurrentTurn = false
     private var pendingInterruption: PendingInterruption?
     private let minInterruptionUnitsWhileAssistantActive = 3
-
-    // MARK: - Context Continuity
-
-    private var liveHistory: [ChatMessage] = []
-    private let maxLiveHistoryDepth = 4  // incomplete marker + follow-up 会让一次交互超过 2 条消息
 
     // MARK: - Echo Suppression
 
@@ -260,7 +279,7 @@ class LiveModeEngine {
         await Task.yield()
 
         // 检查 LIVE 语音模型是否已就绪 (ASR + TTS)
-        if !LiveModelDefinition.isAvailable {
+        if !liveModelsAvailableProvider() {
             print("[Live] ❌ LIVE voice models not available")
             turnPhase = .inactive
             state = .idle
@@ -306,6 +325,7 @@ class LiveModeEngine {
 
         guard vad.isAvailable else {
             print("[Live] ❌ VAD not available")
+            teardownAudioResources()
             turnPhase = .inactive
             state = .idle
             statusMessage = liveStrings.vadUnavailable
@@ -317,6 +337,213 @@ class LiveModeEngine {
         guard turnPhase == .starting else { return }
 
         // Wire turn controller callbacks
+        wireTurnControllerCallbacks()
+
+        // Wire VAD callbacks (hop to MainActor since VAD/audio callbacks fire off-main)
+        vad.onSpeechStart = { [weak self] in
+            Task { @MainActor in
+                self?.handleVADSpeechStart()
+            }
+        }
+
+        vad.onSpeechEnd = { [weak self] samples in
+            Task { @MainActor in
+                self?.handleVADSpeechEnd(samples)
+            }
+        }
+
+        vad.onSpeechChunk = { [weak self] chunk in
+            Task { @MainActor in
+                self?.handleVADSpeechChunk(chunk)
+            }
+        }
+
+        vad.onProbabilityUpdate = { [weak self] probability in
+            Task { @MainActor in
+                self?.handleVADProbabilityUpdate(probability)
+            }
+        }
+
+        // Wire audio idle detection
+        io.onAudioInputIdle = { [weak self] in
+            Task { @MainActor in
+                await self?.handleAudioInputIdle()
+            }
+        }
+
+        // Announce then listen, with conversation-powered greeting.
+        // 用 persistent multimodal conversation 推理替代固定文案, 一举三得:
+        //   1. shader 预热 (首次推理触发 XNNPACK 编译)
+        //   2. Live 的 system prompt 灌入同一个 conversation KV cache
+        //   3. 文本 turn / 图像 turn 后续都复用这一份会话上下文
+        //
+        // Orb 动画时序:
+        //   .idle (暗色)  → LLM 推理 + TTS 合成, 用户体感 "加载中"
+        //   .speaking     → TTS 播放开始, orb 亮起
+        turnPhase = .starting
+        // state 保持 .idle — orb 暗色, 用户看到 "加载中"
+        statusMessage = liveStrings.preparing
+
+        guard let inference, inference.isLoaded else {
+            teardownAudioResources()
+            turnPhase = .inactive
+            state = .idle
+            statusMessage = liveStrings.loadModelFirst
+            return
+        }
+
+        let liveSystemPrompt = PromptBuilder.buildLiveVoiceSystemPrompt(
+            userSystemPrompt: userSystemPrompt,
+            locale: .zhCN
+        )
+
+        do {
+            // 双保险: API systemMessage (E4B 可能支持) + 嵌入首条 user message (E2B 需要)
+            try await inference.enterLiveMode(systemPrompt: liveSystemPrompt)
+        } catch {
+            print("[Live] ❌ Failed to enter Live conversation: \(error)")
+            teardownAudioResources()
+            turnPhase = .inactive
+            state = .idle
+            statusMessage = liveStrings.initializationFailed
+            return
+        }
+
+        // 2. 用 Live conversation 生成一句简短开场白
+        //    把 system prompt 嵌入第一条 user message, 确保模型看到指令
+        var greetingText = ""
+        let greetingUserText = liveLocaleConfig.greetingPrompt
+        let systemHeader = tr("【系统指令】", "[System Instructions]", "【システム指示】")
+        let userHeader = tr("【用户】", "[User]", "【ユーザー】")
+        let greetingPrompt = """
+        \(systemHeader)
+        \(liveSystemPrompt)
+
+        \(userHeader)
+        \(greetingUserText)
+        """
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let stream = inference.generateLive(prompt: greetingPrompt, images: [], audios: [])
+        do {
+            for try await token in stream {
+                greetingText += token
+            }
+        } catch {}
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        print("[Live] 🎤 Greeting generated in \(Int(ms))ms: \"\(greetingText.prefix(80))\"")
+
+        guard turnPhase == .starting else { return }
+
+        // 3. 解析 marker + 清理输出, TTS 播报
+        let cleaned = OutputSanitizer.sanitizeFinal(greetingText, mode: .liveVoice)
+        let spoken = Self.normalizeGreetingSpeech(cleaned, fallback: liveStrings.listeningPrompt + "。")
+
+        // TTS: 先合成 (orb 暗), 合成完成后播放 (orb 在 playerNode.play 时亮起)
+        print("[TTS] 🔊 [greeting] \"\(spoken.prefix(40))\"")
+
+        // 用 onPlaybackStarted 回调精准触发 orb 亮起 —
+        // 在 playerNode.play() 调用时触发, 不是合成完就亮
+        let playbackStartT0 = CFAbsoluteTimeGetCurrent()
+        audioIO?.onPlaybackStarted = { [weak self] in
+            Task { @MainActor in
+                self?.handleGreetingPlaybackStarted(synthStartedAt: playbackStartT0)
+            }
+        }
+
+        let wavData = await Self.synthesizeWithTimeout(tts: tts, text: spoken)
+        guard turnPhase == .starting else {
+            audioIO?.onPlaybackStarted = nil
+            return
+        }
+
+        if let wavData {
+            await tts.playWAV(wavData)
+        } else if tts.allowsSystemFallback {
+            turnPhase = .speaking
+            state = .speaking
+            statusMessage = ""
+            await tts.speakSystem(spoken)
+        } else {
+            print("[TTS] ❌ Greeting skipped: no non-system TTS available")
+            turnPhase = .speaking
+            state = .speaking
+            statusMessage = ""
+        }
+
+        // 清理回调
+        audioIO?.onPlaybackStarted = nil
+        lastAssistantPlaybackEndTime = CFAbsoluteTimeGetCurrent()
+
+        // 4. conversation 已有 context (system + greeting)，后续 turn 直接复用。
+        //    注意：onPlaybackStarted 经由 Task { @MainActor } 异步切回主线程，若 WAV 极短或
+        //    playWAV 快速返回时 turnPhase 可能仍为 .starting（尚未轮到该 Task），必须放行
+        //    .starting || .speaking，同时拦截 .stopping / .inactive。
+        guard turnPhase == .starting || turnPhase == .speaking else { return }
+
+        turnPhase = .listening
+        state = .listening
+        inputLevel = 0
+        statusMessage = liveStrings.listeningPrompt
+        await vad.startListening(audioIO: io)
+    }
+
+    func stop() async {
+        await stopLegacy()
+    }
+
+    private func teardownAudioResources() {
+        // 先断 handler，再清 analyser（防止 displayLink 读到 deallocating 对象）
+        audioIO?.visualisationInputRawHandler = nil
+        audioIO?.visualisationInputHandler  = nil
+        audioIO?.visualisationOutputHandler = nil
+        audioIO?.onPlaybackStarted = nil
+        audioIO?.onAudioInputIdle = nil
+        inputAnalyser  = nil
+        outputAnalyser = nil
+
+        audioIO?.stop()
+        audioIO = nil
+        tts.audioIO = nil
+    }
+
+    @MainActor
+    private func stopLegacy() async {
+        guard turnPhase != .stopping, turnPhase != .inactive else { return }
+        turnPhase = .stopping
+
+        vad.stopListening()
+        await cancelActiveGeneration()
+
+        await inference?.exitLiveMode()
+
+        teardownAudioResources()
+
+        turnController.reset()
+
+        turnPhase = .inactive
+        state = .idle
+        liveCaption = ""
+        inputLevel = 0
+        statusMessage = liveStrings.ended
+        print("[Live] Stopped")
+    }
+
+    // MARK: - Pipecat-style Interruption
+
+    static func normalizeGreetingSpeech(_ cleaned: String, fallback: String) -> String {
+        var text = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        for marker in ["✓", "○", "◐"] {
+            if text.hasPrefix(marker) {
+                text = String(text.dropFirst(marker.count))
+                if text.hasPrefix(" ") { text = String(text.dropFirst()) }
+                break
+            }
+        }
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized.isEmpty ? fallback : normalized
+    }
+
+    func wireTurnControllerCallbacks() {
         turnController.onTurnStarted = { [weak self] in
             guard let self else { return }
             self.cancelIncompleteTurnFollowUp()
@@ -341,7 +568,9 @@ class LiveModeEngine {
             let dur = Double(samples.count) / 16000.0
             print("[Live] 🔇 Turn confirmed (\(String(format: "%.1f", dur))s audio)")
             let gen = self.turnGeneration
-            Task { await self.processAudio(samples, generation: gen) }
+            Task { @MainActor [weak self] in
+                await self?.processAudio(samples, generation: gen)
+            }
         }
 
         turnController.onTurnCancelled = { [weak self] in
@@ -352,236 +581,123 @@ class LiveModeEngine {
             self.state = .listening
             self.statusMessage = self.liveStrings.listeningPrompt
         }
+    }
 
-        // Wire VAD callbacks
-        vad.onSpeechStart = { [weak self] in
-            guard let self else { return }
-            switch self.turnPhase {
-            case .listening, .recording:
-                self.turnController.handleSpeechStart()
-            case .processing, .speaking:
-                self.beginPendingInterruptionIfNeeded()
-            default:
-                break
-            }
+    func handleVADSpeechStart() {
+        switch turnPhase {
+        case .listening, .recording:
+            turnController.handleSpeechStart()
+        case .processing, .speaking:
+            beginPendingInterruptionIfNeeded()
+        default:
+            break
         }
+    }
 
-        vad.onSpeechEnd = { [weak self] samples in
-            guard let self else { return }
-            if self.finalizePendingInterruptionIfNeeded(with: samples) {
-                return
-            }
-            guard self.turnPhase == .listening || self.turnPhase == .recording else { return }
-            self.turnController.handleSpeechEnd(samples: samples)
-        }
-
-        vad.onSpeechChunk = { [weak self] chunk in
-            guard let self else { return }
-            if self.pendingInterruption != nil {
-                self.handleInterruptionSpeechChunk(chunk)
-            } else {
-                self.handleCurrentTurnSpeechChunk(chunk)
-            }
-        }
-
-        vad.onProbabilityUpdate = { [weak self] probability in
-            guard let self else { return }
-            // Probability no longer gates barge-in directly.
-            // Pipecat-style interruption uses semantic confirmation from ASR.
-            self.inputLevel = max(0, min(Double(probability), 1))
-        }
-
-        // Wire audio idle detection
-        io.onAudioInputIdle = { [weak self] in
-            guard let self else { return }
-            // Only act on idle during processing — during starting/speaking/listening
-            // the audio input may be legitimately quiet (e.g. TTS initialization takes ~3s)
-            guard self.turnPhase == .processing else { return }
-            print("[Live] ⚠️ Audio input idle — full cleanup")
-            Task {
-                await self.cancelActiveGeneration()
-                self.turnController.reset()
-                self.turnPhase = .listening
-                self.state = .listening
-                self.statusMessage = self.liveStrings.listeningPrompt
-            }
-        }
-
-        // Announce then listen, with conversation-powered greeting.
-        // 用 persistent multimodal conversation 推理替代固定文案, 一举三得:
-        //   1. shader 预热 (首次推理触发 XNNPACK 编译)
-        //   2. Live 的 system prompt 灌入同一个 conversation KV cache
-        //   3. 文本 turn / 图像 turn 后续都复用这一份会话上下文
-        //
-        // Orb 动画时序:
-        //   .idle (暗色)  → LLM 推理 + TTS 合成, 用户体感 "加载中"
-        //   .speaking     → TTS 播放开始, orb 亮起
-        turnPhase = .starting
-        // state 保持 .idle — orb 暗色, 用户看到 "加载中"
-        statusMessage = liveStrings.preparing
-
-        guard let inference, inference.isLoaded else {
-            turnPhase = .inactive
-            state = .idle
-            statusMessage = liveStrings.loadModelFirst
+    func handleVADSpeechEnd(_ samples: [Float]) {
+        if finalizePendingInterruptionIfNeeded(with: samples) {
             return
         }
+        guard turnPhase == .listening || turnPhase == .recording else { return }
+        turnController.handleSpeechEnd(samples: samples)
+    }
 
-        let liveSystemPrompt = PromptBuilder.buildLiveVoiceSystemPrompt(
-            userSystemPrompt: userSystemPrompt,
-            locale: .zhCN
-        )
-
-        do {
-            // 双保险: API systemMessage (E4B 可能支持) + 嵌入首条 user message (E2B 需要)
-            try await inference.enterLiveMode(systemPrompt: liveSystemPrompt)
-        } catch {
-            print("[Live] ❌ Failed to enter Live conversation: \(error)")
-            turnPhase = .inactive
-            state = .idle
-            statusMessage = liveStrings.initializationFailed
-            return
+    func handleVADSpeechChunk(_ chunk: [Float]) {
+        if pendingInterruption != nil {
+            handleInterruptionSpeechChunk(chunk)
+        } else {
+            handleCurrentTurnSpeechChunk(chunk)
         }
+    }
 
-        // 2. 用 Live conversation 生成一句简短开场白
-        //    把 system prompt 嵌入第一条 user message, 确保模型看到指令
-        var greetingText = ""
-        let greetingUserText = liveLocaleConfig.greetingPrompt
-        let greetingPrompt = """
-        【系统指令】
-        \(liveSystemPrompt)
+    func handleVADProbabilityUpdate(_ probability: Float) {
+        guard turnPhase != .inactive, turnPhase != .stopping else { return }
+        // Probability no longer gates barge-in directly.
+        // Pipecat-style interruption uses semantic confirmation from ASR.
+        inputLevel = max(0, min(Double(probability), 1))
+    }
 
-        【用户】
-        \(greetingUserText)
-        """
-        let t0 = CFAbsoluteTimeGetCurrent()
-        let stream = inference.generateLive(prompt: greetingPrompt, images: [], audios: [])
-        do {
-            for try await token in stream {
-                greetingText += token
-            }
-        } catch {}
-        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
-        print("[Live] 🎤 Greeting generated in \(Int(ms))ms: \"\(greetingText.prefix(80))\"")
-
+    func handleGreetingPlaybackStarted(synthStartedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
         guard turnPhase == .starting else { return }
+        let stateT = CFAbsoluteTimeGetCurrent()
+        turnPhase = .speaking
+        state = .speaking
+        statusMessage = ""
+        print("[Live] 🔆 Orb bright at playback start (Δ\(Int((stateT - synthStartedAt) * 1000))ms from synth start)")
+    }
 
-        // 3. 解析 marker + 清理输出, TTS 播报
-        let cleaned = OutputSanitizer.sanitizeFinal(greetingText, mode: .liveVoice)
-        let spoken: String
-        if cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            spoken = liveStrings.listeningPrompt + "。"
-        } else {
-            // 去掉 marker (✓/○/◐) 前缀 — 兼容有无空格: "✓ 哈喽" 和 "✓哈喽"
-            var text = cleaned
-            for marker in ["✓", "○", "◐"] {
-                if text.hasPrefix(marker) {
-                    text = String(text.dropFirst(marker.count))
-                    if text.hasPrefix(" ") { text = String(text.dropFirst()) }
-                    break
-                }
-            }
-            spoken = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        // TTS: 先合成 (orb 暗), 合成完成后播放 (orb 在 playerNode.play 时亮起)
-        print("[TTS] 🔊 [greeting] \"\(spoken.prefix(40))\"")
-
-        // 用 onPlaybackStarted 回调精准触发 orb 亮起 —
-        // 在 playerNode.play() 调用时触发, 不是合成完就亮
-        let playbackStartT0 = CFAbsoluteTimeGetCurrent()
-        audioIO?.onPlaybackStarted = { [weak self] in
-            let stateT = CFAbsoluteTimeGetCurrent()
-            self?.turnPhase = .speaking
-            self?.state = .speaking
-            self?.statusMessage = ""
-            print("[Live] 🔆 Orb bright at playback start (Δ\(Int((stateT - playbackStartT0) * 1000))ms from synth start)")
-        }
-
-        if let wavData = tts.synthesize(spoken) {
-            await tts.playWAV(wavData)
-        } else if tts.allowsSystemFallback {
-            turnPhase = .speaking
-            state = .speaking
-            statusMessage = ""
-            await tts.speakSystem(spoken)
-        } else {
-            print("[TTS] ❌ Greeting skipped: no non-system TTS available")
-            turnPhase = .speaking
-            state = .speaking
-            statusMessage = ""
-        }
-
-        // 清理回调
-        audioIO?.onPlaybackStarted = nil
-        lastAssistantPlaybackEndTime = CFAbsoluteTimeGetCurrent()
-
-        // 4. conversation 已有 context (system + greeting)，后续 turn 直接复用
-        guard turnPhase == .speaking else { return }
-
+    func handleAudioInputIdle() async {
+        // Only act on idle during processing — during starting/speaking/listening
+        // the audio input may be legitimately quiet (e.g. TTS initialization takes ~3s)
+        guard turnPhase == .processing else { return }
+        print("[Live] ⚠️ Audio input idle — full cleanup")
+        await cancelActiveGeneration()
+        // Re-check phase after suspension: stop() may have transitioned to .stopping/.inactive.
+        guard turnPhase == .processing else { return }
+        turnController.reset()
         turnPhase = .listening
         state = .listening
-        inputLevel = 0
         statusMessage = liveStrings.listeningPrompt
-        await vad.startListening(audioIO: io)
     }
 
-    func stop() async {
-        await stopLegacy()
-    }
-
-    @MainActor
-    private func stopLegacy() async {
-        guard turnPhase != .stopping, turnPhase != .inactive else { return }
-        turnPhase = .stopping
-
-        vad.stopListening()
-        await cancelActiveGeneration()
-
-        await inference?.exitLiveMode()
-
-        // 先断 handler，再清 analyser（防止 displayLink 读到 deallocating 对象）
-        audioIO?.visualisationInputRawHandler = nil
-        audioIO?.visualisationInputHandler  = nil
-        audioIO?.visualisationOutputHandler = nil
-        inputAnalyser  = nil
-        outputAnalyser = nil
-
-        audioIO?.stop()
-        audioIO = nil
-        tts.audioIO = nil
-
-        turnController.reset()
-
-        turnPhase = .inactive
+    func enterStartingForTesting() {
+        turnPhase = .starting
         state = .idle
-        liveCaption = ""
-        inputLevel = 0
-        statusMessage = liveStrings.ended
-        print("[Live] Stopped")
+        statusMessage = liveStrings.preparing
     }
 
-    // MARK: - Pipecat-style Interruption
+    func enterListeningForTesting() {
+        cameraEnabled = false
+        hasOpenedCameraEver = false
+        wireTurnControllerCallbacks()
+        turnController.reset()
+        turnPhase = .listening
+        state = .listening
+        statusMessage = liveStrings.listeningPrompt
+    }
+
+    func runProcessAudioForTesting(_ samples: [Float]) async {
+        turnGeneration &+= 1
+        turnPhase = .processing
+        state = .processing
+        statusMessage = liveStrings.processing
+        await processAudio(samples, generation: turnGeneration)
+    }
+
+    func enterSpeakingForTesting() {
+        wireTurnControllerCallbacks()
+        turnPhase = .speaking
+        state = .speaking
+        statusMessage = liveStrings.speaking
+    }
 
     private func beginPendingInterruptionIfNeeded() {
         guard pendingInterruption == nil else { return }
         cancelIncompleteTurnFollowUp()
         pendingInterruption = PendingInterruption()
         liveCaption = ""
-        asr.beginStreaming()
+        if let override = asrBeginStreamingOverride {
+            override()
+        } else {
+            asr.beginStreaming()
+        }
     }
 
     private func beginCurrentTurnPreview() {
         guard pendingInterruption == nil else { return }
         isPreviewingCurrentTurn = true
         liveCaption = ""
-        asr.beginStreaming()
+        if let override = asrBeginStreamingOverride {
+            override()
+        } else {
+            asr.beginStreaming()
+        }
     }
 
     private func handleCurrentTurnSpeechChunk(_ chunk: [Float]) {
         guard isPreviewingCurrentTurn else { return }
 
-        let result = asr.appendStreaming(samples: chunk)
+        let result = asrAppendStreamingOverride?(chunk) ?? asr.appendStreaming(samples: chunk)
         guard !result.text.isEmpty else { return }
         liveCaption = result.text
     }
@@ -589,7 +705,7 @@ class LiveModeEngine {
     private func handleInterruptionSpeechChunk(_ chunk: [Float]) {
         guard pendingInterruption != nil else { return }
 
-        let result = asr.appendStreaming(samples: chunk)
+        let result = asrAppendStreamingOverride?(chunk) ?? asr.appendStreaming(samples: chunk)
         pendingInterruption?.transcript = result.text
         pendingInterruption?.unitCount = result.unitCount
         if !result.text.isEmpty {
@@ -610,7 +726,7 @@ class LiveModeEngine {
     private func finalizePendingInterruptionIfNeeded(with samples: [Float]) -> Bool {
         guard pendingInterruption != nil else { return false }
 
-        let result = asr.endStreaming()
+        let result = asrEndStreamingOverride?() ?? asr.endStreaming()
         pendingInterruption?.transcript = result.text
         pendingInterruption?.unitCount = result.unitCount
 
@@ -631,7 +747,7 @@ class LiveModeEngine {
 
     private func finalizeCurrentTurnPreview() {
         guard isPreviewingCurrentTurn else { return }
-        let result = asr.endStreaming()
+        let result = asrEndStreamingOverride?() ?? asr.endStreaming()
         if !result.text.isEmpty {
             liveCaption = result.text
         }
@@ -640,11 +756,15 @@ class LiveModeEngine {
 
     private func cancelCurrentTurnPreview() {
         guard isPreviewingCurrentTurn else { return }
-        asr.cancelStreaming()
+        if let override = asrCancelStreamingOverride {
+            override()
+        } else {
+            asr.cancelStreaming()
+        }
         isPreviewingCurrentTurn = false
     }
 
-    private func shouldPromotePendingInterruption(transcript: String, unitCount: Int) -> Bool {
+    func shouldPromotePendingInterruption(transcript: String, unitCount: Int) -> Bool {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
@@ -657,12 +777,16 @@ class LiveModeEngine {
         clearPendingInterruption()
 
         turnGeneration &+= 1
+        let promotedGen = turnGeneration
         turnController.reset()
         turnController.handleSpeechStart()
         turnPhase = .recording
         state = .recording
 
         stopSynthesisPipeline()
+        // Cancel superseded generation immediately before any suspension so a delayed
+        // TTS reset task can never cancel a newer turn's inference.
+        inference?.cancel()
 
         if transcript.isEmpty {
             print("[Live] ⚡ Barge-in — user turn started")
@@ -670,16 +794,23 @@ class LiveModeEngine {
             print("[Live] ⚡ Barge-in — user turn started: \"\(transcript)\"")
         }
 
-        Task { [weak self] in
-            guard let self else { return }
-            await self.ttsQueue?.reset()
-            self.inference?.cancel()
+        Task { @MainActor [weak self] in
+            guard let self, self.turnGeneration == promotedGen else { return }
+            if let override = self.ttsResetOverride {
+                await override()
+            } else {
+                await self.ttsQueue?.reset()
+            }
         }
     }
 
     private func clearPendingInterruption() {
         pendingInterruption = nil
-        asr.cancelStreaming()
+        if let override = asrCancelStreamingOverride {
+            override()
+        } else {
+            asr.cancelStreaming()
+        }
     }
 
     private var isAssistantTurnActive: Bool {
@@ -691,16 +822,6 @@ class LiveModeEngine {
         incompleteTurnTimeoutTask = nil
     }
 
-    private func appendLiveHistory(role: ChatMessage.Role, content: String) {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        liveHistory.append(ChatMessage(role: role, content: trimmed))
-        if liveHistory.count > maxLiveHistoryDepth {
-            liveHistory.removeFirst(liveHistory.count - maxLiveHistoryDepth)
-        }
-    }
-
     private func scheduleIncompleteTurnFollowUp(
         type: LiveIncompleteTurnType,
         transcript: String,
@@ -708,11 +829,12 @@ class LiveModeEngine {
     ) {
         cancelIncompleteTurnFollowUp()
 
-        incompleteTurnTimeoutTask = Task { [weak self] in
+        incompleteTurnTimeoutTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
+            let timeout = self.incompleteTurnTimeoutOverride?(type) ?? type.timeout
             do {
-                try await Task.sleep(nanoseconds: UInt64(type.timeout * 1_000_000_000))
+                try await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
             } catch {
                 return
             }
@@ -725,8 +847,8 @@ class LiveModeEngine {
                 return
             }
 
-            let followUp = await self.generateIncompleteTurnFollowUp(for: type, transcript: transcript)
-            let cleaned = self.stripForTTS(followUp.spokenText)
+            let followUpSpoken = await self.generateIncompleteTurnFollowUp(for: type, transcript: transcript)
+            let cleaned = self.stripForTTS(followUpSpoken)
             guard !cleaned.isEmpty,
                   self.turnGeneration == gen,
                   self.turnPhase == .listening
@@ -740,12 +862,19 @@ class LiveModeEngine {
             self.state = .speaking
             self.statusMessage = self.liveStrings.speaking
             self.lastReply = cleaned
-            await self.ttsQueue?.reset()
+            if let override = self.ttsResetOverride {
+                await override()
+            } else {
+                await self.ttsQueue?.reset()
+            }
             await self.enqueueForPlayback(cleaned, generation: followUpGen)
-            await self.ttsQueue?.waitUntilDone()
+            if let override = self.ttsWaitUntilDoneOverride {
+                await override()
+            } else {
+                await self.ttsQueue?.waitUntilDone()
+            }
 
             guard self.turnGeneration == followUpGen, self.turnPhase == .speaking else { return }
-            self.appendLiveHistory(role: .assistant, content: followUp.historyText)
             self.lastAssistantPlaybackEndTime = CFAbsoluteTimeGetCurrent()
             self.turnPhase = .listening
             self.state = .listening
@@ -754,21 +883,28 @@ class LiveModeEngine {
         }
     }
 
-    private func generateIncompleteTurnFollowUp(
+    func generateIncompleteTurnFollowUp(
         for type: LiveIncompleteTurnType,
         transcript: String
-    ) async -> (spokenText: String, historyText: String) {
+    ) async -> String {
         guard let inference, inference.isLoaded else {
-            let fallback = fallbackIncompleteTurnFollowUp(for: type)
-            return (fallback, "✓ \(fallback)")
+            return fallbackIncompleteTurnFollowUp(for: type)
         }
 
         let userMessage: String
         switch type {
         case .short:
-            userMessage = "用户刚才那句大概率被打断了，几秒后请用一句很短的中文口语提醒他继续说。你必须输出 `✓` 加一个空格再接提醒正文，绝不能输出 `○` 或 `◐`。提醒只能一句，不要解释。用户刚才说的是：\(transcript)"
+            userMessage = tr(
+                "用户刚才那句大概率被打断了，几秒后请用一句很短的中文口语提醒他继续说。你必须输出 `✓` 加一个空格再接提醒正文，绝不能输出 `○` 或 `◐`。提醒只能一句，不要解释。用户刚才说的是：\(transcript)",
+                "The user's last utterance was likely cut off. Prompt them in one very short, natural spoken English sentence to continue. You MUST output `✓` followed by a space and then the prompt; never output `○` or `◐`. Keep it to one sentence with no explanation. What the user just said: \(transcript)",
+                "ユーザーの直前の発話は途中で切れた可能性が高いです。続きを話すよう、ごく短い自然な話し言葉の日本語で一文だけ促してください。必ず先頭に `✓` と半角スペースを出力してから本文を続け、`○` や `◐` は絶対に出力しないでください。説明は不要です。ユーザーの直前の発話：\(transcript)"
+            )
         case .long:
-            userMessage = "用户刚才更像是在思考，稍等后请用一句很短的中文口语温和提醒他想好了再继续。你必须输出 `✓` 加一个空格再接提醒正文，绝不能输出 `○` 或 `◐`。提醒只能一句，不要解释。用户刚才说的是：\(transcript)"
+            userMessage = tr(
+                "用户刚才更像是在思考，稍等后请用一句很短的中文口语温和提醒他想好了再继续。你必须输出 `✓` 加一个空格再接提醒正文，绝不能输出 `○` 或 `◐`。提醒只能一句，不要解释。用户刚才说的是：\(transcript)",
+                "The user seems to be thinking. Gently let them know in one very short, natural spoken English sentence to take their time and continue when ready. You MUST output `✓` followed by a space and then the prompt; never output `○` or `◐`. Keep it to one sentence with no explanation. What the user just said: \(transcript)",
+                "ユーザーは考え中のようです。焦らずまとまったら続けてほしいと、ごく短い自然な話し言葉の日本語で一文だけ優しく伝えてください。必ず先頭に `✓` と半角スペースを出力してから本文を続け、`○` や `◐` は絶対に出力しないでください。説明は不要です。ユーザーの直前の発話：\(transcript)"
+            )
         }
 
         let prompt = PromptBuilder.buildLiveVoiceUserPrompt(
@@ -787,34 +923,43 @@ class LiveModeEngine {
                 }
             }
         } catch {
-            let fallback = fallbackIncompleteTurnFollowUp(for: type)
-            return (fallback, "✓ \(fallback)")
+            return fallbackIncompleteTurnFollowUp(for: type)
         }
 
         var parser = LiveTurnCompletionParser()
         let parsed = parser.consume(text)
+        if case .suppressed = parser.state {
+            return fallbackIncompleteTurnFollowUp(for: type)
+        }
         let parsedSpoken = parsed.speakableText.isEmpty ? parser.finalizeWithoutMarker() : parsed.speakableText
         let spoken = OutputSanitizer.sanitizeFinal(parsedSpoken, mode: .liveVoice)
 
-        if parser.sawCompleteMarker, !spoken.isEmpty {
-            return (spoken, "✓ \(spoken)")
+        if parser.sawCompleteMarker {
+            return spoken.isEmpty ? fallbackIncompleteTurnFollowUp(for: type) : spoken
         }
 
         let cleaned = OutputSanitizer.sanitizeFinal(text, mode: .liveVoice)
         if !cleaned.isEmpty {
-            return (cleaned, cleaned)
+            return cleaned
         }
 
-        let fallback = fallbackIncompleteTurnFollowUp(for: type)
-        return (fallback, "✓ \(fallback)")
+        return fallbackIncompleteTurnFollowUp(for: type)
     }
 
-    private func fallbackIncompleteTurnFollowUp(for type: LiveIncompleteTurnType) -> String {
+    func fallbackIncompleteTurnFollowUp(for type: LiveIncompleteTurnType) -> String {
         switch type {
         case .short:
-            return "你刚才那句还没说完，你继续说。"
+            return tr(
+                "你刚才那句还没说完，你继续说。",
+                "Looks like you weren't finished—go ahead.",
+                "さっきの続きをどうぞ話してください。"
+            )
         case .long:
-            return "不着急，你想好了再继续说。"
+            return tr(
+                "不着急，你想好了再继续说。",
+                "No rush—take your time and continue when you're ready.",
+                "急がなくて大丈夫です。考えがまとまったら続けてください。"
+            )
         }
     }
 
@@ -828,7 +973,11 @@ class LiveModeEngine {
         turnGeneration &+= 1
         inference?.cancel()
         stopSynthesisPipeline()
-        await ttsQueue?.flush()
+        if let override = ttsFlushOverride {
+            await override()
+        } else {
+            await ttsQueue?.flush()
+        }
         cancelCurrentTurnPreview()
         clearPendingInterruption()
         cancelIncompleteTurnFollowUp()
@@ -870,7 +1019,11 @@ class LiveModeEngine {
         metrics.speechSampleCount = samples.count
         currentTurnMetrics = metrics
 
-        await ttsQueue?.reset()
+        if let override = ttsResetOverride {
+            await override()
+        } else {
+            await ttsQueue?.reset()
+        }
 
         guard let inference, inference.isLoaded else {
             print("[Live] ❌ LLM not loaded")
@@ -886,7 +1039,12 @@ class LiveModeEngine {
 
         // Step 1: ASR
         metrics.asrStartedAt = CFAbsoluteTimeGetCurrent()
-        let transcript = await asr.transcribe(samples: samples)
+        let transcript: String
+        if let override = asrTranscribeOverride {
+            transcript = await override(samples)
+        } else {
+            transcript = await asr.transcribe(samples: samples)
+        }
         metrics.asrCompletedAt = CFAbsoluteTimeGetCurrent()
         let asrMs = metrics.asrLatency * 1000
         print("[Live] 📝 ASR (\(String(format: "%.0f", asrMs))ms): \"\(transcript)\"")
@@ -921,7 +1079,7 @@ class LiveModeEngine {
         //        宁可偶尔崩重启, 也比永远看不到图体验好. 长期解法是 Live + 摄像头
         //        强制切 E2B, 这里先按真机当前模型做差异阈值.
         let visionHeadroomThreshold: Int = 500  // TODO: per-model tuning via catalog
-        let currentHeadroom = MemoryStats.headroomMB
+        let currentHeadroom = headroomProvider()
         var frame: CIImage? = nil
         if frameProvider != nil {
             if currentHeadroom >= visionHeadroomThreshold {
@@ -934,7 +1092,11 @@ class LiveModeEngine {
                 }
             } else {
                 print("[Live] ⚠️ Skipping camera frame — headroom \(currentHeadroom) MB < \(visionHeadroomThreshold) MB threshold")
-                liveCaption = "内存不足，已跳过画面识别"
+                liveCaption = tr(
+                    "内存不足，已跳过画面识别",
+                    "Low memory — skipped camera frame",
+                    "メモリ不足のため画面認識をスキップしました"
+                )
             }
         } else {
             print("[Live] 📷 frameProvider is nil")
@@ -959,7 +1121,6 @@ class LiveModeEngine {
         var sentenceBuffer = ""
         var sanitizer = StreamingSanitizer(mode: .liveVoice)
         var incompleteType: LiveIncompleteTurnType?
-        var sawCompleteMarker = false    // ✓ marker 是否实际出现, 影响历史拼接前缀
         var isFirstToken = true
         var isFirstSentence = true
 
@@ -974,6 +1135,7 @@ class LiveModeEngine {
             cameraOff: cameraOffNote
         )
 
+        var memoryGuardStatusOverride: String?
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
@@ -995,7 +1157,7 @@ class LiveModeEngine {
                             }
                             switch marker {
                             case .complete:
-                                sawCompleteMarker = true   // ✓, 继续接 speechToken 作为正常回答
+                                break   // ✓, 继续接 speechToken 作为正常回答
                             case .interrupted:
                                 incompleteType = .short
                                 self.inference?.cancel()
@@ -1069,6 +1231,12 @@ class LiveModeEngine {
             }
         } catch is CancellationError {
             print("[Live] ⏱ LLM timeout (15s)")
+        } catch let memoryError as LiteRTMemoryGuardError {
+            print("[Live] ⚠️ LLM aborted by memory guard: \(memoryError.localizedDescription)")
+            memoryGuardStatusOverride = memoryError.localizedDescription
+            if turnPhase == .processing, turnGeneration == gen {
+                statusMessage = memoryError.localizedDescription
+            }
         } catch {
             print("[Live] ❌ LLM error: \(error)")
         }
@@ -1079,60 +1247,73 @@ class LiveModeEngine {
         synthesisTask = nil
 
         if let incompleteType {
-            currentTurnMetrics = nil
-            lastReply = ""
-
             guard turnPhase == .processing, turnGeneration == gen else {
                 metrics.interrupted = true
+                if currentTurnMetrics?.turnId == gen {
+                    currentTurnMetrics = nil
+                }
                 print(metrics.summary())
                 return
             }
 
+            currentTurnMetrics = nil
+            lastReply = ""
+
             let marker = String(incompleteType.marker)
             print("[Live] \(marker) Incomplete user turn — suppressing assistant reply")
-            appendLiveHistory(role: .user, content: transcript)
-            appendLiveHistory(role: .assistant, content: marker)
 
             turnPhase = .listening
             state = .listening
-            statusMessage = liveStrings.listeningPrompt
+            statusMessage = memoryGuardStatusOverride ?? liveStrings.listeningPrompt
             scheduleIncompleteTurnFollowUp(type: incompleteType, transcript: transcript, generation: gen)
             print("[Live] 👂 Listening...")
+            return
+        }
+
+        guard turnPhase == .processing, turnGeneration == gen else {
+            metrics.interrupted = true
+            if currentTurnMetrics?.turnId == gen {
+                currentTurnMetrics = nil
+            }
+            print(metrics.summary())
             return
         }
 
         lastReply = OutputSanitizer.sanitizeFinal(rawBuffer, mode: .liveVoice)
         print("[Live] 💬 Reply: \"\(lastReply.prefix(60))\"")
 
-        guard turnPhase == .processing, turnGeneration == gen else {
-            metrics.interrupted = true
+        if let memoryGuardStatusOverride, lastReply.isEmpty {
             currentTurnMetrics = nil
             print(metrics.summary())
+            turnPhase = .listening
+            state = .listening
+            statusMessage = memoryGuardStatusOverride
+            inputLevel = 0
+            print("[Live] 👂 Listening (memory guard notice retained)...")
             return
         }
         turnPhase = .speaking
         state = .speaking
-        statusMessage = liveStrings.speaking
-        await ttsQueue?.waitUntilDone()
+        if memoryGuardStatusOverride == nil {
+            statusMessage = liveStrings.speaking
+        }
+        if let override = ttsWaitUntilDoneOverride {
+            await override()
+        } else {
+            await ttsQueue?.waitUntilDone()
+        }
 
         // Sync TTS timestamp from shared metrics (set by enqueueForPlayback)
-        if let shared = currentTurnMetrics {
+        if let shared = currentTurnMetrics, shared.turnId == gen {
             metrics.ttsFirstChunkAt = shared.ttsFirstChunkAt
+            currentTurnMetrics = nil
         }
-        currentTurnMetrics = nil
 
-        // Final guard BEFORE updating history/metrics — don't commit interrupted turns
+        // Final guard BEFORE printing metrics — don't report interrupted turns as normal completion
         guard turnPhase == .speaking, turnGeneration == gen else {
             metrics.interrupted = true
             print(metrics.summary())
             return
-        }
-
-        // Only commit to history if turn completed without interruption
-        if !transcript.isEmpty && !lastReply.isEmpty {
-            appendLiveHistory(role: .user, content: transcript)
-            let assistantHistory = sawCompleteMarker ? "✓ \(lastReply)" : lastReply
-            appendLiveHistory(role: .assistant, content: assistantHistory)
         }
 
         // Print metrics (uninterrupted turn)
@@ -1141,7 +1322,7 @@ class LiveModeEngine {
         lastAssistantPlaybackEndTime = CFAbsoluteTimeGetCurrent()
         turnPhase = .listening
         state = .listening
-        statusMessage = liveStrings.listeningPrompt
+        statusMessage = memoryGuardStatusOverride ?? liveStrings.listeningPrompt
         inputLevel = 0
         print("[Live] 👂 Listening...")
     }
@@ -1155,17 +1336,16 @@ class LiveModeEngine {
         // Generation guard: don't enqueue if this turn has been superseded
         guard turnGeneration == gen else { return }
 
-        if tts.usesSharedAudioEngine {
-            let wavData: Data? = await withTaskGroup(of: Data?.self) { group in
-                group.addTask { [tts] in tts.synthesize(cleaned) }
-                group.addTask {
-                    try? await Task.sleep(nanoseconds: 10_000_000_000)
-                    return nil as Data?
-                }
-                let first = await group.next() ?? nil
-                group.cancelAll()
-                return first
+        if let override = ttsEnqueueOverride {
+            if currentTurnMetrics != nil && currentTurnMetrics!.ttsFirstChunkAt == 0 {
+                currentTurnMetrics!.ttsFirstChunkAt = CFAbsoluteTimeGetCurrent()
             }
+            await override(cleaned, gen)
+            return
+        }
+
+        if tts.usesSharedAudioEngine {
+            let wavData = await Self.synthesizeWithTimeout(tts: tts, text: cleaned)
             guard let wavData else {
                 print("[Live] ⏱ TTS timeout or empty for: \"\(cleaned.prefix(20))\"")
                 return
@@ -1191,7 +1371,20 @@ class LiveModeEngine {
         }
     }
 
-    private func stripForTTS(_ text: String) -> String {
+    nonisolated private static func synthesizeWithTimeout(tts: TTSService, text: String) async -> Data? {
+        await withTaskGroup(of: Data?.self) { group in
+            group.addTask { tts.synthesize(text) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                return nil as Data?
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    func stripForTTS(_ text: String) -> String {
         var s = text
         s = s.replacingOccurrences(of: "**", with: "")
         s = s.replacingOccurrences(of: "*", with: "")
@@ -1219,7 +1412,7 @@ class LiveModeEngine {
 
     // MARK: - Speakable Segment Extraction
 
-    private func extractSpeakableSegments(from buffer: String) -> (segments: [String], remainder: String) {
+    func extractSpeakableSegments(from buffer: String) -> (segments: [String], remainder: String) {
         var segments: [String] = []
         var lastSplit = buffer.startIndex
 

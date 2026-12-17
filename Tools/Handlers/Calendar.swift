@@ -1,5 +1,6 @@
 import EventKit
 import Foundation
+import PhoneClawCore
 
 enum CalendarTools {
     private static let calendarContract = PhoneGroundToolContract(
@@ -59,15 +60,15 @@ enum CalendarTools {
         ))
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Internal Helpers
 
-    private struct CalendarQueryRange {
+    struct CalendarQueryRange {
         let start: Date
         let end: Date
         let label: String
     }
 
-    private struct CalendarEventSnapshot {
+    struct CalendarEventSnapshot: Sendable {
         let id: String
         let title: String
         let start: Date
@@ -79,7 +80,43 @@ enum CalendarTools {
         let availability: String
     }
 
-    private struct CalendarBusyStats {
+    enum CalendarFilterResolution: Equatable {
+        case allCalendars
+        case matched([String])
+        case noMatchingCalendar
+    }
+
+    static func resolveCalendarFilter(
+        _ filter: String?,
+        availableTitles: [String]
+    ) -> CalendarFilterResolution {
+        guard let filter = filter?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !filter.isEmpty else {
+            return .allCalendars
+        }
+        let needle = filter.lowercased()
+        let matches = availableTitles.filter { $0.lowercased().contains(needle) }
+        return matches.isEmpty ? .noMatchingCalendar : .matched(matches)
+    }
+
+    #if os(iOS)
+    /// Thin store override for simulator white-box tests (never enabled in production).
+    struct StoreOverride: Sendable {
+        var availableCalendarTitles: @Sendable () -> [String]
+        var hasWritableCalendar: @Sendable () -> Bool
+        var saveEvent: @Sendable (_ title: String, _ start: Date, _ end: Date, _ location: String?, _ notes: String?) throws -> String
+        var fetchEvents: @Sendable (_ start: Date, _ end: Date, _ matchedCalendarTitles: [String]?) throws -> [CalendarEventSnapshot]
+    }
+
+    private static let storeOverrideLock = NSLock()
+    private static var _storeOverride: StoreOverride?
+    static var storeOverride: StoreOverride? {
+        get { storeOverrideLock.withLock { _storeOverride } }
+        set { storeOverrideLock.withLock { _storeOverride = newValue } }
+    }
+    #endif
+
+    struct CalendarBusyStats {
         let busyMinutes: Int
         let allDayCount: Int
         let freeWindows: [[String: Any]]
@@ -200,40 +237,61 @@ enum CalendarTools {
             )
         }
 
-        guard let calendar = writableEventCalendar() else {
-            return calendarFailure(
-                summary: tr(
-                    "当前没有可写的日历，请先在系统日历 App 中启用或创建一个日历。",
-                    "No writable calendar is available. Please enable or create one in the system Calendar app first.",
-                    "書き込み可能なカレンダーがありません。先にシステムのカレンダーAppで有効化するか、新しく作成してください。"
-                ),
-                detail: tr(
-                    "没有可用于新建事项的可写日历，请先在系统日历中启用或创建一个日历",
-                    "No writable calendar available for new events — enable or create one in the system Calendar app first",
-                    "新規予定に使える書き込み可能なカレンダーがありません。先にシステムのカレンダーで有効化するか作成してください"
-                ),
-                errorCode: "CALENDAR_NO_WRITABLE"
-            )
-        }
+        let eventId: String
+        if let override = storeOverride {
+            guard override.hasWritableCalendar() else {
+                return calendarFailure(
+                    summary: tr(
+                        "当前没有可写的日历，请先在系统日历 App 中启用或创建一个日历。",
+                        "No writable calendar is available. Please enable or create one in the system Calendar app first.",
+                        "書き込み可能なカレンダーがありません。先にシステムのカレンダーAppで有効化するか、新しく作成してください。"
+                    ),
+                    detail: tr(
+                        "没有可用于新建事项的可写日历，请先在系统日历中启用或创建一个日历",
+                        "No writable calendar available for new events — enable or create one in the system Calendar app first",
+                        "新規予定に使える書き込み可能なカレンダーがありません。先にシステムのカレンダーで有効化するか作成してください"
+                    ),
+                    errorCode: "CALENDAR_NO_WRITABLE"
+                )
+            }
+            eventId = try override.saveEvent(title, startDate, endDate, location, notes)
+        } else {
+            guard let calendar = writableEventCalendar() else {
+                return calendarFailure(
+                    summary: tr(
+                        "当前没有可写的日历，请先在系统日历 App 中启用或创建一个日历。",
+                        "No writable calendar is available. Please enable or create one in the system Calendar app first.",
+                        "書き込み可能なカレンダーがありません。先にシステムのカレンダーAppで有効化するか、新しく作成してください。"
+                    ),
+                    detail: tr(
+                        "没有可用于新建事项的可写日历，请先在系统日历中启用或创建一个日历",
+                        "No writable calendar available for new events — enable or create one in the system Calendar app first",
+                        "新規予定に使える書き込み可能なカレンダーがありません。先にシステムのカレンダーで有効化するか作成してください"
+                    ),
+                    errorCode: "CALENDAR_NO_WRITABLE"
+                )
+            }
 
-        let event = EKEvent(eventStore: SystemStores.event)
-        event.calendar = calendar
-        event.title = title
-        event.startDate = startDate
-        event.endDate = endDate
-        if let location, !location.isEmpty {
-            event.location = location
-        }
-        if let notes, !notes.isEmpty {
-            event.notes = notes
-        }
+            let event = EKEvent(eventStore: SystemStores.event)
+            event.calendar = calendar
+            event.title = title
+            event.startDate = startDate
+            event.endDate = endDate
+            if let location, !location.isEmpty {
+                event.location = location
+            }
+            if let notes, !notes.isEmpty {
+                event.notes = notes
+            }
 
-        try SystemStores.event.save(event, span: .thisEvent, commit: true)
+            try SystemStores.event.save(event, span: .thisEvent, commit: true)
+            eventId = event.eventIdentifier ?? ""
+        }
 
         let detail = successPayload(
             result: summary,
             extras: [
-                "eventId": event.eventIdentifier ?? "",
+                "eventId": eventId,
                 "title": title,
                 "start": iso8601String(from: startDate),
                 "end": iso8601String(from: endDate),
@@ -290,35 +348,85 @@ enum CalendarTools {
             )
         }
 
-        let calendars = SystemStores.event.calendars(for: .event)
-        let filteredCalendars: [EKCalendar]? = {
-            guard let calendarFilter, !calendarFilter.isEmpty else { return nil }
-            let needle = calendarFilter.lowercased()
-            let matches = calendars.filter { $0.title.lowercased().contains(needle) }
-            return matches.isEmpty ? nil : matches
-        }()
-        let predicate = SystemStores.event.predicateForEvents(
-            withStart: range.start,
-            end: range.end,
-            calendars: filteredCalendars
-        )
-        let events = SystemStores.event.events(matching: predicate)
-            .sorted { $0.startDate < $1.startDate }
-            .prefix(limit)
-            .map { event -> CalendarEventSnapshot in
-                let title = (event.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                return CalendarEventSnapshot(
-                    id: event.eventIdentifier ?? "",
-                    title: title.isEmpty ? tr("未命名日程", "Untitled event", "名称未設定の予定") : title,
-                    start: event.startDate,
-                    end: event.endDate,
-                    isAllDay: event.isAllDay,
-                    location: event.location,
-                    notes: includeNotes ? event.notes : nil,
-                    calendarTitle: event.calendar.title,
-                    availability: availabilityLabel(event.availability)
-                )
+        let events: [CalendarEventSnapshot]
+        if let override = storeOverride {
+            let resolution = resolveCalendarFilter(
+                calendarFilter,
+                availableTitles: override.availableCalendarTitles()
+            )
+            let rawEvents: [CalendarEventSnapshot]
+            switch resolution {
+            case .noMatchingCalendar:
+                // Never fall back to `nil` (all calendars) when the user explicitly
+                // asked for a calendar name that matches no existing calendar.
+                rawEvents = []
+            case .allCalendars:
+                rawEvents = try override.fetchEvents(range.start, range.end, nil)
+            case .matched(let matchedTitles):
+                rawEvents = try override.fetchEvents(range.start, range.end, matchedTitles)
             }
+            events = rawEvents
+                .sorted { $0.start < $1.start }
+                .prefix(limit)
+                .map { event -> CalendarEventSnapshot in
+                    let title = event.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return CalendarEventSnapshot(
+                        id: event.id,
+                        title: title.isEmpty ? tr("未命名日程", "Untitled event", "名称未設定の予定") : title,
+                        start: event.start,
+                        end: event.end,
+                        isAllDay: event.isAllDay,
+                        location: event.location,
+                        notes: includeNotes ? event.notes : nil,
+                        calendarTitle: event.calendarTitle,
+                        availability: event.availability
+                    )
+                }
+        } else {
+            let calendars = SystemStores.event.calendars(for: .event)
+            let resolution = resolveCalendarFilter(
+                calendarFilter,
+                availableTitles: calendars.map(\.title)
+            )
+            let matchedEKCalendars: [EKCalendar]?
+            var skipQueryForEmptyMatch = false
+            switch resolution {
+            case .noMatchingCalendar:
+                matchedEKCalendars = []
+                skipQueryForEmptyMatch = true
+            case .allCalendars:
+                matchedEKCalendars = nil
+            case .matched:
+                let needle = (calendarFilter ?? "").lowercased()
+                matchedEKCalendars = calendars.filter { $0.title.lowercased().contains(needle) }
+            }
+            if skipQueryForEmptyMatch {
+                events = []
+            } else {
+                let predicate = SystemStores.event.predicateForEvents(
+                    withStart: range.start,
+                    end: range.end,
+                    calendars: matchedEKCalendars
+                )
+                events = SystemStores.event.events(matching: predicate)
+                    .sorted { $0.startDate < $1.startDate }
+                    .prefix(limit)
+                    .map { event -> CalendarEventSnapshot in
+                        let title = (event.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        return CalendarEventSnapshot(
+                            id: event.eventIdentifier ?? "",
+                            title: title.isEmpty ? tr("未命名日程", "Untitled event", "名称未設定の予定") : title,
+                            start: event.startDate,
+                            end: event.endDate,
+                            isAllDay: event.isAllDay,
+                            location: event.location,
+                            notes: includeNotes ? event.notes : nil,
+                            calendarTitle: event.calendar.title,
+                            availability: availabilityLabel(event.availability)
+                        )
+                    }
+            }
+        }
         #endif
 
         let eventList = Array(events)
@@ -345,8 +453,7 @@ enum CalendarTools {
         return CanonicalToolResult(success: true, summary: summary, detail: detail)
     }
 
-    private static func parseCalendarQueryRange(_ args: [String: Any]) -> CalendarQueryRange? {
-        let now = Date()
+    static func parseCalendarQueryRange(_ args: [String: Any], now: Date = Date()) -> CalendarQueryRange? {
         var calendar = Foundation.Calendar.current
         calendar.timeZone = .current
 
@@ -361,7 +468,8 @@ enum CalendarTools {
 
         if let startRaw,
            let preset = presetRange(for: startRaw, now: now, calendar: calendar),
-           endRaw == nil {
+           endRaw == nil,
+           days == 0 {
             return preset
         }
 
@@ -413,7 +521,7 @@ enum CalendarTools {
         )
     }
 
-    private static func presetRange(
+    static func presetRange(
         for raw: String,
         now: Date,
         calendar: Foundation.Calendar
@@ -442,7 +550,7 @@ enum CalendarTools {
         if ["yesterday", "昨天", "昨日"].contains(normalized) {
             return daysFromToday(-1, label: tr("昨天", "Yesterday", "昨日"))
         }
-        if normalized.contains("后天") {
+        if ["后天", "後天", "明後日"].contains(normalized) {
             return daysFromToday(2, label: tr("后天", "The day after tomorrow", "明後日"))
         }
 
@@ -477,7 +585,7 @@ enum CalendarTools {
         return nil
     }
 
-    private static func dayPartRange(
+    static func dayPartRange(
         for raw: String,
         parsedDate: Date,
         calendar: Foundation.Calendar
@@ -512,7 +620,7 @@ enum CalendarTools {
         return nil
     }
 
-    private static func busyStats(
+    static func busyStats(
         for events: [CalendarEventSnapshot],
         in range: CalendarQueryRange
     ) -> CalendarBusyStats {
@@ -544,7 +652,7 @@ enum CalendarTools {
         )
     }
 
-    private static func mergeIntervals(_ intervals: [(Date, Date)]) -> [(Date, Date)] {
+    static func mergeIntervals(_ intervals: [(Date, Date)]) -> [(Date, Date)] {
         var result: [(Date, Date)] = []
         for interval in intervals {
             guard let last = result.last else {
@@ -560,7 +668,7 @@ enum CalendarTools {
         return result
     }
 
-    private static func freeWindows(
+    static func freeWindows(
         in range: CalendarQueryRange,
         busyIntervals: [(Date, Date)]
     ) -> [[String: Any]] {
@@ -592,7 +700,7 @@ enum CalendarTools {
         ])
     }
 
-    private static func eventPayload(
+    static func eventPayload(
         _ event: CalendarEventSnapshot,
         includeNotes: Bool
     ) -> [String: Any] {
@@ -614,7 +722,7 @@ enum CalendarTools {
         return payload
     }
 
-    private static func calendarQuerySummary(
+    static func calendarQuerySummary(
         range: CalendarQueryRange,
         events: [CalendarEventSnapshot],
         stats: CalendarBusyStats
@@ -671,7 +779,7 @@ enum CalendarTools {
         return "\(formatter.string(from: start)) - \(formatter.string(from: end))"
     }
 
-    private static func formatMinutes(_ minutes: Int) -> String {
+    static func formatMinutes(_ minutes: Int) -> String {
         if minutes < 60 {
             return tr("\(minutes) 分钟", "\(minutes) minutes", "\(minutes) 分")
         }
@@ -689,25 +797,39 @@ enum CalendarTools {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func boundedInt(_ value: Any?, defaultValue: Int, min: Int, max: Int) -> Int {
+    static func boundedInt(_ value: Any?, defaultValue: Int, min: Int, max: Int) -> Int {
         let raw: Int?
-        switch value {
-        case let int as Int:
-            raw = int
-        case let double as Double:
-            raw = Int(double)
-        case let number as NSNumber:
-            raw = number.intValue
-        case let string as String:
-            raw = Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
-        default:
+        if value is Bool {
             raw = nil
+        } else if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            raw = nil
+        } else {
+            switch value {
+            case let int as Int:
+                raw = int
+            case let double as Double:
+                if double.isNaN {
+                    raw = nil
+                } else if double <= Double(min) {
+                    raw = min
+                } else if double >= Double(max) {
+                    raw = max
+                } else {
+                    raw = Int(double)
+                }
+            case let number as NSNumber:
+                raw = number.intValue
+            case let string as String:
+                raw = Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
+            default:
+                raw = nil
+            }
         }
         let resolved = raw ?? defaultValue
         return Swift.max(min, Swift.min(max, resolved))
     }
 
-    private static func boolArg(_ value: Any?) -> Bool? {
+    static func boolArg(_ value: Any?) -> Bool? {
         switch value {
         case let bool as Bool:
             return bool
@@ -724,7 +846,7 @@ enum CalendarTools {
     }
 
     #if os(iOS)
-    private static func availabilityLabel(_ availability: EKEventAvailability) -> String {
+    static func availabilityLabel(_ availability: EKEventAvailability) -> String {
         switch availability {
         case .busy:
             return "busy"

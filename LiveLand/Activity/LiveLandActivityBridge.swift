@@ -1,4 +1,5 @@
 import Foundation
+import PhoneClawActivityContract
 
 #if canImport(ActivityKit)
 import ActivityKit
@@ -39,9 +40,10 @@ actor LiveLandActivityBridge {
 
     func startSession(
         headline: String = "PhoneClaw LIVE",
-        detail: String = "正在启动",
+        detail: String? = nil,
         entryPoint: String = "liveLand"
     ) async {
+        let resolvedDetail = detail ?? tr("正在启动", "Starting", "起動中")
         #if canImport(ActivityKit)
         guard #available(iOS 16.2, *) else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
@@ -49,7 +51,7 @@ actor LiveLandActivityBridge {
         self.entryPoint = entryPoint
         await endExistingActivitiesBeforeRequest(
             headline: headline,
-            detail: detail,
+            detail: resolvedDetail,
             entryPoint: entryPoint
         )
 
@@ -57,7 +59,7 @@ actor LiveLandActivityBridge {
         let state = LiveLandActivityAttributes.ContentState(
             phase: "starting",
             headline: headline,
-            detail: detail,
+            detail: resolvedDetail,
             entryPoint: entryPoint,
             skillID: nil,
             skillName: nil,
@@ -172,29 +174,12 @@ actor LiveLandActivityBridge {
             return true
         }
 
-        guard allowTransientRequest else {
+        if allowTransientRequest {
+            print("[LiveLandActivity] transient result request disabled for iOS 17/18 compatibility")
+        } else {
             print("[LiveLandActivity] transient result blocked by caller")
-            return false
         }
-
-        guard #available(iOS 18.0, *) else {
-            print("[LiveLandActivity] transient result unavailable before iOS 18")
-            return false
-        }
-
-        do {
-            transientResultActivity = try Activity.request(
-                attributes: LiveLandActivityAttributes(sessionID: UUID().uuidString),
-                content: content,
-                pushType: nil,
-                style: .transient
-            )
-            print("[LiveLandActivity] transient result started id=\(transientResultActivity?.id ?? "unknown")")
-            return true
-        } catch {
-            print("[LiveLandActivity] transient result start failed: \(error)")
-            return false
-        }
+        return false
         #else
         return false
         #endif
@@ -279,16 +264,17 @@ actor LiveLandActivityBridge {
 
     func endSession(
         headline: String = "PhoneClaw LIVE",
-        detail: String = "已结束",
+        detail: String? = nil,
         entryPoint: String? = nil
     ) async {
+        let resolvedDetail = detail ?? tr("已结束", "Ended", "終了")
         #if canImport(ActivityKit)
         guard #available(iOS 16.2, *) else { return }
 
         let finalState = LiveLandActivityAttributes.ContentState(
             phase: "ended",
             headline: headline,
-            detail: detail,
+            detail: resolvedDetail,
             entryPoint: entryPoint ?? self.entryPoint,
             skillID: nil,
             skillName: nil,

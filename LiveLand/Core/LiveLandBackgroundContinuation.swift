@@ -1,26 +1,45 @@
 import Foundation
+import PhoneClawCore
 
 #if canImport(BackgroundTasks)
 import BackgroundTasks
 #endif
 
-final class LiveLandBackgroundContinuation {
+private struct UncheckedTaskBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+final class LiveLandBackgroundContinuation: @unchecked Sendable {
     static let shared = LiveLandBackgroundContinuation()
 
     static let taskIdentifier = "com.kellyvv.phoneclaw.liveland-continuation"
 
+    private static let registrationLock = NSLock()
+    private static var registeredTaskResults: [String: Bool] = [:]
+
     private let lock = NSLock()
+    let gate = BackgroundGPUContinuationGate()
+    private let supportsBackgroundGPUOverride: Bool?
     private var registered = false
     private var registrationAccepted = false
-    private var sessionActive = false
-    private var activeTask: AnyObject?
-    private var activeRequestIdentifier: String?
     private var activeTitle = "PhoneClaw LiveLand"
     private var activeSubtitle = "Listening"
 
-    private init() {}
+    init(supportsBackgroundGPUOverride: Bool? = nil) {
+        self.supportsBackgroundGPUOverride = supportsBackgroundGPUOverride
+    }
+
+    /// 系统到期回收后台续期任务时触发的异步回调：
+    /// 严格在等待该异步回调完成推理取消与本地 Metal GPU 运行时卸载后，才向系统调用 `setTaskCompleted(success: false)`。
+    var onExpiration: (@Sendable () async -> Void)? {
+        get { gate.onExpiration }
+        set { gate.onExpiration = newValue }
+    }
 
     var supportsBackgroundGPU: Bool {
+        if let supportsBackgroundGPUOverride {
+            return supportsBackgroundGPUOverride
+        }
         #if canImport(BackgroundTasks)
         if #available(iOS 26.0, *) {
             return BGTaskScheduler.supportedResources.contains(.gpu)
@@ -29,7 +48,22 @@ final class LiveLandBackgroundContinuation {
         return false
     }
 
+    /// 当前是否持有已被系统实际唤醒授予（`handle(task:)` 已到达）且包含 `.gpu` 资源的后台续期任务。
+    /// 注意：仅 `submit` 请求尚未收到 `handle(task:)` 时严禁提前返真。
+    var isGPUContinuationActive: Bool {
+        gate.isGPUActive(supportsBackgroundGPU: supportsBackgroundGPU)
+    }
+
+    /// 若刚提交了 `.gpu` 续期请求但 `handle(task:)` 尚未异步到达，执行短时有界等待以避免退后台第 0 毫秒误拆 GPU。
+    func waitForPendingGPULaunchIfNeeded(timeout: TimeInterval = 0.45) async -> Bool {
+        await gate.waitForPendingGPULaunchIfNeeded(
+            supportsBackgroundGPU: supportsBackgroundGPU,
+            timeout: timeout
+        )
+    }
+
     func register() {
+        guard supportsBackgroundGPUOverride == nil else { return }
         #if canImport(BackgroundTasks)
         if #available(iOS 26.0, *) {
             lock.lock()
@@ -40,11 +74,18 @@ final class LiveLandBackgroundContinuation {
             registered = true
             lock.unlock()
 
-            let ok = BGTaskScheduler.shared.register(
-                forTaskWithIdentifier: Self.taskIdentifier,
-                using: nil
-            ) { [weak self] task in
-                self?.handle(task: task)
+            let ok: Bool = Self.registrationLock.withLock {
+                if let existingResult = Self.registeredTaskResults[Self.taskIdentifier] {
+                    return existingResult
+                }
+                let registeredOK = BGTaskScheduler.shared.register(
+                    forTaskWithIdentifier: Self.taskIdentifier,
+                    using: nil
+                ) { [weak self] task in
+                    self?.handle(task: task)
+                }
+                Self.registeredTaskResults[Self.taskIdentifier] = registeredOK
+                return registeredOK
             }
             lock.lock()
             registrationAccepted = ok
@@ -55,6 +96,13 @@ final class LiveLandBackgroundContinuation {
     }
 
     func begin(title: String = "PhoneClaw LiveLand", subtitle: String = "Listening") {
+        guard supportsBackgroundGPUOverride == nil else {
+            lock.lock()
+            activeTitle = title
+            activeSubtitle = subtitle
+            lock.unlock()
+            return
+        }
         #if canImport(BackgroundTasks)
         guard #available(iOS 26.0, *) else {
             print("[LiveLandBackground] continuous task unavailable before iOS 26")
@@ -65,21 +113,20 @@ final class LiveLandBackgroundContinuation {
 
         lock.lock()
         let canSubmit = registrationAccepted
-        sessionActive = true
         activeTitle = title
         activeSubtitle = subtitle
-        let existing = activeTask
-        let existingIdentifier = activeRequestIdentifier
         lock.unlock()
+
+        let snapshot = gate.markSessionBeginning(canSubmit: canSubmit)
 
         guard canSubmit else {
             print("[LiveLandBackground] submit skipped: no registered launch handler")
             return
         }
 
-        if let existing = existing as? BGContinuedProcessingTask {
+        if let existing = snapshot.existingTask as? BGContinuedProcessingTask {
             update(task: existing, phase: "starting", detail: subtitle)
-            print("[LiveLandBackground] begin reuse id=\(existingIdentifier ?? "unknown")")
+            print("[LiveLandBackground] begin reuse id=\(snapshot.existingIdentifier ?? "unknown")")
             return
         }
 
@@ -91,7 +138,8 @@ final class LiveLandBackgroundContinuation {
         )
         request.strategy = .fail
 
-        if BGTaskScheduler.supportedResources.contains(.gpu) {
+        let requestsGPU = BGTaskScheduler.supportedResources.contains(.gpu)
+        if requestsGPU {
             request.requiredResources = .gpu
             print("[LiveLandBackground] requesting background GPU")
         } else {
@@ -99,17 +147,11 @@ final class LiveLandBackgroundContinuation {
         }
 
         do {
-            lock.lock()
-            activeRequestIdentifier = requestIdentifier
-            lock.unlock()
+            gate.markRequestSubmitted(identifier: requestIdentifier, requestsGPU: requestsGPU)
             try BGTaskScheduler.shared.submit(request)
             print("[LiveLandBackground] submitted id=\(requestIdentifier)")
         } catch {
-            lock.lock()
-            if activeRequestIdentifier == requestIdentifier {
-                activeRequestIdentifier = nil
-            }
-            lock.unlock()
+            gate.markRequestSubmitFailed(identifier: requestIdentifier)
             print("[LiveLandBackground] submit failed: \(error)")
         }
         #endif
@@ -118,24 +160,25 @@ final class LiveLandBackgroundContinuation {
     func update(phase: String, detail: String) {
         #if canImport(BackgroundTasks)
         guard #available(iOS 26.0, *) else { return }
-        lock.lock()
-        let task = activeTask
-        lock.unlock()
-        guard let task = task as? BGContinuedProcessingTask else { return }
+        guard let task = gate.currentActiveTask as? BGContinuedProcessingTask else { return }
         update(task: task, phase: phase, detail: detail)
         #endif
     }
 
     func end(success: Bool) {
-        #if canImport(BackgroundTasks)
-        guard #available(iOS 26.0, *) else { return }
+        let task = gate.endSession()
         lock.lock()
-        sessionActive = false
-        let task = activeTask
-        activeTask = nil
-        activeRequestIdentifier = nil
         let title = activeTitle
         lock.unlock()
+
+        guard supportsBackgroundGPUOverride == nil else {
+            _ = task
+            _ = title
+            return
+        }
+
+        #if canImport(BackgroundTasks)
+        guard #available(iOS 26.0, *) else { return }
 
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
 
@@ -145,6 +188,9 @@ final class LiveLandBackgroundContinuation {
         task.updateTitle(title, subtitle: success ? "Ended" : "Stopped")
         task.setTaskCompleted(success: success)
         print("[LiveLandBackground] completed success=\(success)")
+        #else
+        _ = task
+        _ = title
         #endif
     }
 
@@ -156,10 +202,12 @@ final class LiveLandBackgroundContinuation {
             return
         }
 
+        let launched = gate.markTaskLaunched(
+            continuedTask,
+            fallbackIdentifier: task.identifier,
+            supportsBackgroundGPU: supportsBackgroundGPU
+        )
         lock.lock()
-        activeTask = continuedTask
-        let keepRunning = sessionActive
-        let requestIdentifier = activeRequestIdentifier ?? task.identifier
         let subtitle = activeSubtitle
         lock.unlock()
 
@@ -169,31 +217,44 @@ final class LiveLandBackgroundContinuation {
         }
         continuedTask.progress.totalUnitCount = 100
         update(task: continuedTask, phase: "starting", detail: subtitle)
-        print("[LiveLandBackground] handler id=\(requestIdentifier) active=\(keepRunning)")
+        print("[LiveLandBackground] handler id=\(launched.requestIdentifier) active=\(launched.keepRunning) gpu=\(launched.grantedGPU)")
 
-        if !keepRunning {
+        if !launched.keepRunning {
             complete(task: continuedTask, success: false, reason: "handler_inactive")
         }
     }
 
     @available(iOS 26.0, *)
     private func expire(task: BGContinuedProcessingTask) {
-        complete(task: task, success: false, reason: "expired_by_system")
+        lock.lock()
+        let title = activeTitle
+        lock.unlock()
+        let taskBox = UncheckedTaskBox(value: task)
+
+        gate.handleExpiration(for: task, graceTimeout: 2.5) { wasActiveTask in
+            let expiredTask = taskBox.value
+            guard wasActiveTask else {
+                expiredTask.setTaskCompleted(success: false)
+                print("[LiveLandBackground] expire ignored stale task")
+                return
+            }
+            expiredTask.progress.totalUnitCount = 100
+            expiredTask.progress.completedUnitCount = max(expiredTask.progress.completedUnitCount, 1)
+            expiredTask.updateTitle(title, subtitle: "Stopped")
+            expiredTask.setTaskCompleted(success: false)
+            print("[LiveLandBackground] completed success=false reason=expired_by_system")
+        }
     }
 
     @available(iOS 26.0, *)
     private func complete(task: BGContinuedProcessingTask, success: Bool, reason: String) {
+        let isActiveTask = gate.claimCompletionIfActive(task)
         lock.lock()
-        sessionActive = false
-        let isActiveTask = activeTask === task
         let title = activeTitle
-        if isActiveTask {
-            activeTask = nil
-            activeRequestIdentifier = nil
-        }
         lock.unlock()
 
         guard isActiveTask else {
+            task.setTaskCompleted(success: false)
             print("[LiveLandBackground] complete ignored stale reason=\(reason)")
             return
         }
@@ -220,7 +281,7 @@ final class LiveLandBackgroundContinuation {
     }
     #endif
 
-    private func progressUnit(for phase: String) -> Int64 {
+    func progressUnit(for phase: String) -> Int64 {
         switch phase {
         case "starting": return 5
         case "listening": return 15
@@ -235,7 +296,7 @@ final class LiveLandBackgroundContinuation {
         }
     }
 
-    private func clipped(_ text: String) -> String {
+    func clipped(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "Active" }
         guard trimmed.count > 80 else { return trimmed }
